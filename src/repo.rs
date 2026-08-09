@@ -7,20 +7,17 @@ use std::path::{Path, PathBuf};
 use crate::config::CustomIntegration;
 
 /// 中心仓库根目录：
-/// 优先 `CMAKETOOL_LOCAL` 环境变量，否则 `dirs::data_dir()/cmaketool/local`
-/// （Linux 即 ~/.local/share/cmaketool/local）。
-/// 中心仓库根目录：
-/// 优先 `CMAKETOOL_LOCAL` 环境变量，否则 `dirs::data_dir()/cmaketool/local`
-/// （Linux 即 ~/.local/share/cmaketool/local）。
+/// 优先 `CMAKETOOL_REPOSITORIES` 环境变量，否则
+/// `dirs::data_dir()/CMakeTools/repositories`（Linux 即 ~/.local/share/CMakeTools/repositories）。
 pub fn repo_root() -> PathBuf {
-    std::env::var_os("CMAKETOOL_LOCAL")
+    std::env::var_os("CMAKETOOL_REPOSITORIES")
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             dirs::data_dir()
                 .unwrap_or_else(|| PathBuf::from("."))
-                .join("cmaketool")
-                .join("local")
+                .join("CMakeTools")
+                .join("repositories")
         })
 }
 
@@ -471,8 +468,8 @@ pub fn list_custom() -> Result<()> {
     if rules.is_empty() {
         println!("中心仓库中暂无 custom 包。");
         println!("仓库目录: {}", custom_dir().display());
-        println!("可通过环境变量 CMAKETOOL_LOCAL 指定其他仓库根目录，");
-        println!("例如: CMAKETOOL_LOCAL=/path/to/repo cmaketool list-custom");
+        println!("可通过环境变量 CMAKETOOL_REPOSITORIES 指定其他仓库根目录，");
+        println!("例如: CMAKETOOL_REPOSITORIES=/path/to/repo cmaketool list-custom");
         return Ok(());
     }
     for (_, rule) in rules {
@@ -517,7 +514,7 @@ mod tests {
         .unwrap();
         std::fs::write(base.join("vcpkg/boost/cmaketool.toml"), "name = \"boost\"\n").unwrap();
         // SAFETY: ENV_LOCK 已串行化，无其他测试同时修改该变量。
-        unsafe { std::env::set_var("CMAKETOOL_LOCAL", &base) };
+        unsafe { std::env::set_var("CMAKETOOL_REPOSITORIES", &base) };
 
         let rules = discover_vcpkg().unwrap();
         let names: Vec<String> = rules.iter().map(|(_, r)| r.name.clone()).collect();
@@ -529,7 +526,7 @@ mod tests {
         assert_eq!(fmt.triplet.as_deref(), Some("x64-linux"));
 
         // SAFETY: 与 set_var 对称，测试结束清理。
-        unsafe { std::env::remove_var("CMAKETOOL_LOCAL") };
+        unsafe { std::env::remove_var("CMAKETOOL_REPOSITORIES") };
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -566,7 +563,7 @@ mod tests {
         )
         .unwrap();
         // SAFETY: ENV_LOCK 已串行化，无其他测试同时修改该变量。
-        unsafe { std::env::set_var("CMAKETOOL_LOCAL", &base) };
+        unsafe { std::env::set_var("CMAKETOOL_REPOSITORIES", &base) };
 
         let rules = discover_toolchains().unwrap();
         let names: Vec<String> = rules.iter().map(|(_, r)| r.name.clone()).collect();
@@ -579,7 +576,7 @@ mod tests {
         assert_eq!(stm.c_compiler.as_deref(), Some(""));
 
         // SAFETY: 与 set_var 对称，测试结束清理。
-        unsafe { std::env::remove_var("CMAKETOOL_LOCAL") };
+        unsafe { std::env::remove_var("CMAKETOOL_REPOSITORIES") };
         let _ = std::fs::remove_dir_all(&base);
     }
 }

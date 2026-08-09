@@ -129,7 +129,7 @@ pub fn run(name_hint: Option<&str>, output: &Path, reset: bool) -> Result<()> {
                 let rules = crate::repo::discover()?;
                 if rules.is_empty() {
                     println!(
-                        "中心仓库中没有 custom 包，可用环境变量 CMAKETOOL_LOCAL 指定仓库位置"
+                        "中心仓库中没有 custom 包，可用环境变量 CMAKETOOL_REPOSITORIES 指定仓库位置"
                     );
                     continue;
                 }
@@ -164,7 +164,7 @@ pub fn run(name_hint: Option<&str>, output: &Path, reset: bool) -> Result<()> {
                 let rules = crate::repo::discover_vcpkg()?;
                 if rules.is_empty() {
                     println!(
-                        "中心仓库中没有 vcpkg 包，可用环境变量 CMAKETOOL_LOCAL 指定仓库位置"
+                        "中心仓库中没有 vcpkg 包，可用环境变量 CMAKETOOL_REPOSITORIES 指定仓库位置"
                     );
                     continue;
                 }
@@ -258,7 +258,7 @@ pub fn run(name_hint: Option<&str>, output: &Path, reset: bool) -> Result<()> {
     let toolchain = if modules.iter().any(|m| m == "toolchain") {
         let rules = crate::repo::discover_toolchains()?;
         if rules.is_empty() {
-            println!("中心仓库中没有工具链模板，可用环境变量 CMAKETOOL_LOCAL 指定仓库位置");
+            println!("中心仓库中没有工具链模板，可用环境变量 CMAKETOOL_REPOSITORIES 指定仓库位置");
             None
         } else {
             let mut items: Vec<String> = rules

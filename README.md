@@ -114,9 +114,9 @@ vcpkg，写法见下节「依赖管理」。
 
 ### 中心仓库
 
-custom、vcpkg、toolchain 三类资源都放在中心仓库，仓库根目录默认是
-`~/.local/share/cmaketool/local`（即 `dirs::data_dir()/cmaketool/local`），
-可用环境变量 `CMAKETOOL_LOCAL` 覆盖：
+custom、vcpkg、toolchain 三类资源都放在全局中心仓库，根目录默认是
+`~/.local/share/CMakeTools/repositories`（即 `dirs::data_dir()/CMakeTools/repositories`），
+可用环境变量 `CMAKETOOL_REPOSITORIES` 覆盖：
 
 ```
 <root>/
