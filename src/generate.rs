@@ -58,6 +58,14 @@ pub fn generate(cfg: &Config, output: &Path) -> Result<GeneratedFiles> {
         ));
     }
 
+    if cfg.packages.iter().any(|p| p.source == PkgSource::Vcpkg) {
+        files.push((PathBuf::from("vcpkg.json"), render_vcpkg_json(cfg)?));
+        files.push((
+            PathBuf::from("CMakePresets.json"),
+            render_cmake_presets(cfg)?,
+        ));
+    }
+
     for t in &cfg.targets {
         for s in &t.sources {
             if !output.join(s).exists() {
@@ -134,6 +142,12 @@ fn render_cmakelists(cfg: &Config, use_deps_module: bool) -> String {
             s.push_str(&custom_dep_block(pk, cfg));
         }
         s.push('\n');
+    }
+
+    if cfg.packages.iter().any(|p| p.source == PkgSource::Vcpkg) {
+        s.push_str("# ---------- vcpkg 依赖 ----------\n");
+        s.push_str("# 使用 vcpkg manifest 模式，依赖声明见 vcpkg.json\n");
+        s.push_str("# 配置时请使用 CMakePresets.json 的 default preset 以启用 vcpkg 工具链\n\n");
     }
 
     let includable: Vec<&str> = p
@@ -384,6 +398,64 @@ pub(crate) fn find_package_line(pk: &Package) -> String {
     line
 }
 
+/// vcpkg manifest（vcpkg.json）：port 用 Package.port（无则包名），features 非空才输出。
+fn render_vcpkg_json(cfg: &Config) -> Result<String> {
+    let deps: Vec<serde_json::Value> = cfg
+        .packages
+        .iter()
+        .filter(|p| p.source == PkgSource::Vcpkg)
+        .map(|p| {
+            let name = p.port.clone().unwrap_or_else(|| p.name.clone());
+            if p.features.is_empty() {
+                serde_json::json!({ "name": name })
+            } else {
+                serde_json::json!({ "name": name, "features": p.features })
+            }
+        })
+        .collect();
+    let doc = serde_json::json!({
+        "name": cfg.project.name,
+        "version": cfg.project.version,
+        "dependencies": deps,
+    });
+    serde_json::to_string_pretty(&doc).map_err(Into::into)
+}
+
+/// CMakePresets.json：default 预设启用 vcpkg 工具链；
+/// 同时有 toolchain 时追加 chainload 与 triplet（triplet 从 vcpkg 包取，无则省略）。
+fn render_cmake_presets(cfg: &Config) -> Result<String> {
+    let mut vars = serde_json::Map::new();
+    vars.insert(
+        "CMAKE_TOOLCHAIN_FILE".to_string(),
+        serde_json::json!("${env.VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake"),
+    );
+    if cfg.toolchain.is_some() {
+        vars.insert(
+            "VCPKG_CHAINLOAD_TOOLCHAIN_FILE".to_string(),
+            serde_json::json!("${sourceDir}/cmake/toolchain.cmake"),
+        );
+        let triplet = cfg
+            .packages
+            .iter()
+            .filter(|p| p.source == PkgSource::Vcpkg)
+            .find_map(|p| p.triplet.clone());
+        if let Some(t) = triplet {
+            vars.insert("VCPKG_TARGET_TRIPLET".to_string(), serde_json::json!(t));
+        }
+    }
+    let doc = serde_json::json!({
+        "version": 3,
+        "cmakeMinimumRequired": { "major": 3, "minor": 21, "patch": 0 },
+        "configurePresets": [{
+            "name": "default",
+            "displayName": "vcpkg 默认配置",
+            "binaryDir": "${sourceDir}/build",
+            "cacheVariables": vars,
+        }],
+    });
+    serde_json::to_string_pretty(&doc).map_err(Into::into)
+}
+
 fn render_toolchain(tc: &Toolchain) -> String {
     let processor = tc
         .system_processor
@@ -559,12 +631,30 @@ mod tests {
     }
 
     fn cmake(cfg: &Config) -> String {
+        file(cfg, "CMakeLists.txt")
+    }
+
+    fn file(cfg: &Config, name: &str) -> String {
         generate(cfg, &PathBuf::from("/tmp/cmt-test-out"))
             .unwrap()
             .into_iter()
-            .find(|(p, _)| p.as_path() == Path::new("CMakeLists.txt"))
+            .find(|(p, _)| p.as_path() == Path::new(name))
             .map(|(_, c)| c)
             .unwrap()
+    }
+
+    fn vcpkg_pkg(name: &str) -> Package {
+        Package {
+            name: name.to_string(),
+            components: vec![],
+            link_name: None,
+            required: true,
+            source: PkgSource::Vcpkg,
+            custom: None,
+            port: Some(name.to_string()),
+            features: vec![],
+            triplet: None,
+        }
     }
 
     #[test]
@@ -720,5 +810,97 @@ mod tests {
         assert!(text.contains("find_package(Threads REQUIRED)"));
         assert!(text.contains("add_subdirectory(third_party/zlib/.)"));
         assert!(text.contains("target_link_libraries(demo PRIVATE zlibstatic Threads::Threads)"));
+    }
+
+    #[test]
+    fn vcpkg_manifest_and_no_find_package() {
+        let cfg = cfg_with(vec![vcpkg_pkg("fmt")], vec!["fmt"]);
+        let text = cmake(&cfg);
+        assert!(text.contains("vcpkg manifest"));
+        assert!(text.contains("vcpkg.json"));
+        assert!(!text.contains("find_package(fmt"));
+        assert!(!text.contains("add_subdirectory(third_party/fmt"));
+        assert!(text.contains("target_link_libraries(demo PRIVATE fmt::fmt)"));
+
+        let manifest = file(&cfg, "vcpkg.json");
+        let v: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+        assert_eq!(v["name"], "demo");
+        assert_eq!(v["version"], "0.1.0");
+        assert_eq!(v["dependencies"][0]["name"], "fmt");
+        assert!(v["dependencies"][0].get("features").is_none());
+    }
+
+    #[test]
+    fn vcpkg_manifest_port_and_features() {
+        let mut pkg = vcpkg_pkg("fmt");
+        pkg.port = Some("fmt-real".to_string());
+        pkg.features = vec!["unicode".to_string(), "clock".to_string()];
+        let cfg = cfg_with(vec![pkg], vec!["fmt"]);
+        let manifest = file(&cfg, "vcpkg.json");
+        let v: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+        assert_eq!(v["dependencies"][0]["name"], "fmt-real");
+        assert_eq!(v["dependencies"][0]["features"][0], "unicode");
+        assert_eq!(v["dependencies"][0]["features"][1], "clock");
+    }
+
+    #[test]
+    fn vcpkg_presets_vcpkg_only() {
+        let cfg = cfg_with(vec![vcpkg_pkg("fmt")], vec!["fmt"]);
+        let presets = file(&cfg, "CMakePresets.json");
+        let v: serde_json::Value = serde_json::from_str(&presets).unwrap();
+        let vars = &v["configurePresets"][0]["cacheVariables"];
+        assert_eq!(
+            vars["CMAKE_TOOLCHAIN_FILE"],
+            "${env.VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake"
+        );
+        assert!(vars.get("VCPKG_CHAINLOAD_TOOLCHAIN_FILE").is_none());
+        assert!(vars.get("VCPKG_TARGET_TRIPLET").is_none());
+        assert_eq!(v["configurePresets"][0]["name"], "default");
+    }
+
+    #[test]
+    fn vcpkg_presets_with_toolchain_and_triplet() {
+        let mut pkg = vcpkg_pkg("fmt");
+        pkg.triplet = Some("arm64-linux".to_string());
+        let mut cfg = cfg_with(vec![pkg], vec!["fmt"]);
+        cfg.toolchain = Some(Toolchain {
+            name: "arm-none-eabi".to_string(),
+            ..Default::default()
+        });
+        let presets = file(&cfg, "CMakePresets.json");
+        let v: serde_json::Value = serde_json::from_str(&presets).unwrap();
+        let vars = &v["configurePresets"][0]["cacheVariables"];
+        assert_eq!(
+            vars["CMAKE_TOOLCHAIN_FILE"],
+            "${env.VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake"
+        );
+        assert_eq!(
+            vars["VCPKG_CHAINLOAD_TOOLCHAIN_FILE"],
+            "${sourceDir}/cmake/toolchain.cmake"
+        );
+        assert_eq!(vars["VCPKG_TARGET_TRIPLET"], "arm64-linux");
+    }
+
+    #[test]
+    fn no_vcpkg_files_without_vcpkg_packages() {
+        let cfg = cfg_with(
+            vec![Package {
+                name: "Threads".to_string(),
+                components: vec![],
+                link_name: None,
+                required: true,
+                source: PkgSource::System,
+                custom: None,
+                port: None,
+                features: vec![],
+                triplet: None,
+            }],
+            vec!["Threads"],
+        );
+        let files = generate(&cfg, &PathBuf::from("/tmp/cmt-test-out")).unwrap();
+        assert!(!files.iter().any(|(p, _)| p.as_path() == Path::new("vcpkg.json")));
+        assert!(
+            !files.iter().any(|(p, _)| p.as_path() == Path::new("CMakePresets.json"))
+        );
     }
 }

@@ -29,6 +29,38 @@ pub fn custom_dir() -> PathBuf {
     repo_root().join("custom")
 }
 
+/// vcpkg 根目录：优先 `VCPKG_ROOT` 环境变量，否则检查常见位置（$HOME/vcpkg、$HOME/.vcpkg）。
+pub fn vcpkg_root() -> Option<PathBuf> {
+    std::env::var_os("VCPKG_ROOT")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            let home = std::env::var_os("HOME").map(PathBuf::from)?;
+            [home.join("vcpkg"), home.join(".vcpkg")]
+                .into_iter()
+                .find(|cand| cand.is_dir())
+        })
+}
+
+/// 扫描 `<vcpkg_root>/ports/*/` 目录名（排序），vcpkg 不可用或 ports 目录缺失时返回空。
+pub fn vcpkg_ports() -> Vec<String> {
+    let Some(root) = vcpkg_root() else {
+        return vec![];
+    };
+    let Ok(rd) = std::fs::read_dir(root.join("ports")) else {
+        return vec![];
+    };
+    let mut names: Vec<String> = rd
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+        .filter(|n| !n.starts_with('.'))
+        .collect();
+    names.sort();
+    names
+}
+
 /// 单条 custom 规则（对应 <root>/custom/<pkg>/cmaketool.toml）。
 ///
 /// 相比 `config::CustomDep` 多了 name/description/min_cmake，version 放在本结构里。
@@ -287,5 +319,29 @@ fn integration_str(i: CustomIntegration) -> &'static str {
         CustomIntegration::AddSubdirectory => "add_subdirectory",
         CustomIntegration::Prebuilt => "prebuilt",
         CustomIntegration::FetchContent => "fetchcontent",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vcpkg_root_prefers_env_var() {
+        let base = std::env::temp_dir().join("cmt-vcpkg-test-root");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("ports/zlip")).unwrap();
+        std::fs::create_dir_all(base.join("ports/boost")).unwrap();
+        std::fs::create_dir_all(base.join("ports").join(".cache")).unwrap();
+        std::fs::write(base.join("ports/not-a-port.txt"), "x").unwrap();
+        // SAFETY: 测试中唯一修改 VCPKG_ROOT 的线程，无其他测试读取该变量。
+        unsafe { std::env::set_var("VCPKG_ROOT", &base) };
+
+        assert_eq!(vcpkg_root().as_deref(), Some(base.as_path()));
+        assert_eq!(vcpkg_ports(), vec!["boost", "zlip"]);
+
+        // SAFETY: 与 set_var 对称，测试结束清理。
+        unsafe { std::env::remove_var("VCPKG_ROOT") };
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

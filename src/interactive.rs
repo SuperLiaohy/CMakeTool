@@ -108,11 +108,13 @@ pub fn run(name_hint: Option<&str>, output: &Path, reset: bool) -> Result<()> {
         .collect();
 
     let mut packages: Vec<Package> = ex.map(|c| c.packages.clone()).unwrap_or_default();
-    let cat_labels = ["custom 手动库", "system find_package", "完成"];
+    let cat_labels = ["custom 手动库", "vcpkg 包管理器", "system find_package", "完成"];
     let cat_default = if packages.iter().any(|p| p.source == PkgSource::Custom) {
         0
-    } else if packages.iter().any(|p| p.source == PkgSource::System) {
+    } else if packages.iter().any(|p| p.source == PkgSource::Vcpkg) {
         1
+    } else if packages.iter().any(|p| p.source == PkgSource::System) {
+        2
     } else {
         0
     };
@@ -159,6 +161,41 @@ pub fn run(name_hint: Option<&str>, output: &Path, reset: bool) -> Result<()> {
                 }
             }
             1 => {
+                let Some(root) = crate::repo::vcpkg_root() else {
+                    println!("未找到 vcpkg，可用 VCPKG_ROOT 环境变量指定");
+                    continue;
+                };
+                let ports = crate::repo::vcpkg_ports();
+                if ports.is_empty() {
+                    println!("vcpkg ports 目录为空: {}", root.join("ports").display());
+                    continue;
+                }
+                let defaults: Vec<bool> = ports
+                    .iter()
+                    .map(|port| {
+                        packages.iter().any(|p| {
+                            p.source == PkgSource::Vcpkg
+                                && (p.port.as_deref() == Some(port.as_str()) || p.name == *port)
+                        })
+                    })
+                    .collect();
+                let sel_idx = MultiSelect::new()
+                    .with_prompt("选择 vcpkg 端口（空格多选，回车确认）")
+                    .items(&ports)
+                    .defaults(&defaults)
+                    .interact()?;
+                let sel: Vec<String> = sel_idx.iter().map(|&i| ports[i].clone()).collect();
+                packages.retain(|p| p.source != PkgSource::Vcpkg || sel.contains(&p.name));
+                for port in &sel {
+                    if !packages
+                        .iter()
+                        .any(|p| p.source == PkgSource::Vcpkg && p.name == *port)
+                    {
+                        packages.push(existing_vcpkg_package(ex, port));
+                    }
+                }
+            }
+            2 => {
                 let pkg_choices = ["OpenMP", "Threads", "ZLIB", "Boost"];
                 let defaults: Vec<bool> = pkg_choices
                     .iter()
@@ -262,7 +299,7 @@ pub fn run(name_hint: Option<&str>, output: &Path, reset: bool) -> Result<()> {
         link_libs: vec![],
         link_packages: packages
             .iter()
-            .filter(|p| p.source == PkgSource::Custom)
+            .filter(|p| matches!(p.source, PkgSource::Custom | PkgSource::Vcpkg))
             .map(|p| p.name.clone())
             .collect(),
     };
@@ -336,6 +373,26 @@ fn existing_package(ex: Option<&Config>, name: &str) -> Package {
             features: vec![],
             triplet: None,
         })
+}
+
+fn existing_vcpkg_package(ex: Option<&Config>, port: &str) -> Package {
+    ex.and_then(|c| {
+        c.packages
+            .iter()
+            .find(|p| p.source == PkgSource::Vcpkg && p.name == port)
+    })
+    .cloned()
+    .unwrap_or(Package {
+        name: port.to_string(),
+        components: vec![],
+        link_name: None,
+        required: true,
+        source: PkgSource::Vcpkg,
+        custom: None,
+        port: Some(port.to_string()),
+        features: vec![],
+        triplet: None,
+    })
 }
 
 fn package_from_rule(rule: &crate::repo::CustomRule) -> Package {
