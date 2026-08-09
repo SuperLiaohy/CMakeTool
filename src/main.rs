@@ -33,6 +33,12 @@ enum Command {
         #[arg(long)]
         reset: bool,
     },
+    /// 给已有项目添加/移除依赖（复用 init 的依赖选择流程）
+    Deps {
+        /// 项目目录
+        #[arg(short, long, default_value = ".")]
+        output: PathBuf,
+    },
     /// 从 TOML 配置文件生成
     Generate {
         /// 配置文件路径
@@ -114,6 +120,7 @@ fn main() -> Result<()> {
             name,
             reset,
         } => interactive::run(name.as_deref(), &output, reset),
+        Command::Deps { output } => interactive::run_deps(&output),
         Command::Generate { config, output } => {
             let cfg = Config::load(&config)?;
             let out = output.unwrap_or_else(|| {
@@ -168,6 +175,9 @@ fn main() -> Result<()> {
 
 fn manual_config(a: NewArgs) -> Config {
     let mut modules = a.modules;
+    if !modules.iter().any(|m| m == "deps") {
+        modules.insert(0, "deps".to_string());
+    }
     let toolchain = a.toolchain.map(|name| {
         if !modules.iter().any(|m| m == "toolchain") {
             modules.push("toolchain".to_string());
