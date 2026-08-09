@@ -107,7 +107,7 @@ pub fn run(name_hint: Option<&str>, output: &Path, reset: bool) -> Result<()> {
         .filter(|s| !s.is_empty())
         .collect();
 
-    let packages = select_packages(ex, output)?;
+    let packages = select_packages(output)?;
 
     let tests = Confirm::new()
         .with_prompt("启用 CTest 测试")
@@ -233,22 +233,15 @@ pub fn run(name_hint: Option<&str>, output: &Path, reset: bool) -> Result<()> {
 
 /// 依赖类别选择循环（custom / vcpkg / system），返回用户选中的 packages。
 /// 供 init 与 deps 子命令复用。
-pub(crate) fn select_packages(ex: Option<&Config>, output: &Path) -> Result<Vec<Package>> {
-    let mut packages: Vec<Package> = ex.map(|c| c.packages.clone()).unwrap_or_default();
+/// 依赖类别选择循环（custom / vcpkg / system），从空选择开始收集新包。
+/// 供 init 与 deps 子命令复用；deps 子命令下只添加不预选。
+pub(crate) fn select_packages(output: &Path) -> Result<Vec<Package>> {
+    let mut packages: Vec<Package> = Vec::new();
     let cat_labels = ["custom 手动库", "vcpkg 包管理器", "system find_package", "完成"];
-    let cat_default = if packages.iter().any(|p| p.source == PkgSource::Custom) {
-        0
-    } else if packages.iter().any(|p| p.source == PkgSource::Vcpkg) {
-        1
-    } else if packages.iter().any(|p| p.source == PkgSource::System) {
-        2
-    } else {
-        0
-    };
     loop {
         let cat = Select::new()
             .with_prompt("依赖类别（可多次进入补充，选择完成后回车）")
-            .default(cat_default)
+            .default(0)
             .items(&cat_labels)
             .interact()?;
         match cat {
@@ -267,18 +260,12 @@ pub(crate) fn select_packages(ex: Option<&Config>, output: &Path) -> Result<Vec<
                         _ => r.name.clone(),
                     })
                     .collect();
-                let defaults: Vec<bool> = rules
-                    .iter()
-                    .map(|(_, r)| packages.iter().any(|p| p.name == r.name))
-                    .collect();
+                let defaults: Vec<bool> = rules.iter().map(|_| false).collect();
                 let sel_idx = MultiSelect::new()
                     .with_prompt("选择 custom 包（空格多选，回车确认）")
                     .items(&items)
                     .defaults(&defaults)
                     .interact()?;
-                let sel_names: Vec<String> =
-                    sel_idx.iter().map(|&i| rules[i].1.name.clone()).collect();
-                packages.retain(|p| p.source != PkgSource::Custom || sel_names.contains(&p.name));
                 for &i in &sel_idx {
                     let (dir, rule) = &rules[i];
                     if !packages.iter().any(|p| p.name == rule.name) {
@@ -302,22 +289,12 @@ pub(crate) fn select_packages(ex: Option<&Config>, output: &Path) -> Result<Vec<
                         _ => r.name.clone(),
                     })
                     .collect();
-                let defaults: Vec<bool> = rules
-                    .iter()
-                    .map(|(_, r)| {
-                        packages
-                            .iter()
-                            .any(|p| p.source == PkgSource::Vcpkg && p.name == r.name)
-                    })
-                    .collect();
+                let defaults: Vec<bool> = rules.iter().map(|_| false).collect();
                 let sel_idx = MultiSelect::new()
                     .with_prompt("选择 vcpkg 包（空格多选，回车确认）")
                     .items(&items)
                     .defaults(&defaults)
                     .interact()?;
-                let sel_names: Vec<String> =
-                    sel_idx.iter().map(|&i| rules[i].1.name.clone()).collect();
-                packages.retain(|p| p.source != PkgSource::Vcpkg || sel_names.contains(&p.name));
                 for &i in &sel_idx {
                     let rule = &rules[i].1;
                     if !packages
@@ -330,20 +307,16 @@ pub(crate) fn select_packages(ex: Option<&Config>, output: &Path) -> Result<Vec<
             }
             2 => {
                 let pkg_choices = ["OpenMP", "Threads", "ZLIB", "Boost"];
-                let defaults: Vec<bool> = pkg_choices
-                    .iter()
-                    .map(|c| packages.iter().any(|p| p.name == *c))
-                    .collect();
+                let defaults: Vec<bool> = pkg_choices.iter().map(|_| false).collect();
                 let pkg_idx = MultiSelect::new()
                     .with_prompt("find_package 依赖（可回车跳过）")
                     .items(&pkg_choices)
                     .defaults(&defaults)
                     .interact()?;
-                let sel: Vec<&str> = pkg_idx.iter().map(|&i| pkg_choices[i]).collect();
-                packages.retain(|p| p.source != PkgSource::System || sel.contains(&p.name.as_str()));
-                for name in sel {
+                for &i in &pkg_idx {
+                    let name = pkg_choices[i];
                     if !packages.iter().any(|p| p.name == name) {
-                        packages.push(existing_package(ex, name));
+                        packages.push(default_system_package(name));
                     }
                 }
             }
@@ -368,20 +341,18 @@ pub(crate) fn load_existing(output: &Path) -> Result<Option<Config>> {
     }
 }
 
-pub(crate) fn existing_package(ex: Option<&Config>, name: &str) -> Package {
-    ex.and_then(|c| c.packages.iter().find(|p| p.name == name))
-        .cloned()
-        .unwrap_or(Package {
-            name: name.to_string(),
-            components: vec![],
-            link_name: None,
-            required: true,
-            source: PkgSource::System,
-            custom: None,
-            port: None,
-            features: vec![],
-            triplet: None,
-        })
+fn default_system_package(name: &str) -> Package {
+    Package {
+        name: name.to_string(),
+        components: vec![],
+        link_name: None,
+        required: true,
+        source: PkgSource::System,
+        custom: None,
+        port: None,
+        features: vec![],
+        triplet: None,
+    }
 }
 
 pub(crate) fn package_from_vcpkg_rule(rule: &crate::repo::VcpkgRule) -> Package {
@@ -458,43 +429,420 @@ fn toolchain_from_rule(rule: &crate::repo::ToolchainRule) -> Toolchain {
     }
 }
 
-/// cmaketool deps 子命令：给已有项目添加/移除依赖（复用 init 的依赖选择流程）。
+/// cmaketool deps 子命令：增量添加依赖（追加到 cmake/deps.cmake，不做移除、不做全量重写）。
 pub fn run_deps(output: &Path) -> Result<()> {
-    let Some(mut cfg) = load_existing(output)? else {
-        bail!(
-            "未找到 {}，请先在当前目录运行 cmaketool init",
-            output.join("project.toml").display()
-        );
-    };
-    let packages = select_packages(Some(&cfg), output)?;
-    cfg.packages = packages;
-    let new_links: Vec<String> = cfg
-        .packages
-        .iter()
-        .filter(|p| matches!(p.source, PkgSource::Custom | PkgSource::Vcpkg))
-        .map(|p| p.name.clone())
-        .collect();
-    for t in &mut cfg.targets {
-        t.link_packages.retain(|n| new_links.contains(n));
-        for n in &new_links {
-            if !t.link_packages.contains(n) {
-                t.link_packages.push(n.clone());
+    let cmake_path = output.join("CMakeLists.txt");
+    if !cmake_path.exists() {
+        bail!("未找到 {}，请先运行 cmaketool init", cmake_path.display());
+    }
+    // 先检测已存在依赖再选择——select_packages 会把选中的 custom 包复制到 third_party/，
+    // 若后检测会把刚复制的新包误判为"已存在"。
+    let existing = detect_existing_deps(output);
+    let new_packages = select_packages(output)?;
+    if new_packages.is_empty() {
+        println!("未选择任何依赖，无改动");
+        return Ok(());
+    }
+    let mut to_add: Vec<Package> = Vec::new();
+    for p in new_packages {
+        if existing.contains(&pkg_key(&p)) {
+            println!("  ✓ {} 已在项目中，跳过", p.name);
+        } else {
+            to_add.push(p);
+        }
+    }
+    if to_add.is_empty() {
+        return Ok(());
+    }
+    append_deps_block(output, &to_add)?;
+    merge_vcpkg_json(output, &to_add)?;
+    if to_add.iter().any(|p| p.source == PkgSource::Vcpkg) {
+        let presets_path = output.join("CMakePresets.json");
+        let has_vcpkg_hint = if presets_path.exists() {
+            std::fs::read_to_string(&presets_path)
+                .map(|s| s.contains("VCPKG_ROOT"))
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if !has_vcpkg_hint {
+            println!("提示: 新增了 vcpkg 依赖，请重新运行 cmaketool init 以启用 vcpkg 工具链");
+        }
+    }
+    Ok(())
+}
+
+/// 依赖 key（用于去重）：custom/system 用包名，vcpkg 用 port（缺省包名）。
+fn pkg_key(p: &Package) -> String {
+    match p.source {
+        PkgSource::Custom | PkgSource::System => p.name.clone(),
+        PkgSource::Vcpkg => p.port.clone().unwrap_or_else(|| p.name.clone()),
+    }
+}
+
+/// 检测项目中已存在的依赖 key：custom 看 third_party/<name>/，vcpkg 看 vcpkg.json，system 看 deps.cmake。
+fn detect_existing_deps(output: &Path) -> Vec<String> {
+    let mut keys = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(output.join("third_party")) {
+        for e in rd.flatten() {
+            if let Some(n) = e.file_name().to_str().map(String::from) {
+                keys.push(n);
             }
         }
     }
-    if !cfg.project.modules.iter().any(|m| m == "deps") {
-        cfg.project.modules.insert(0, "deps".to_string());
+    let vj = output.join("vcpkg.json");
+    if let Some(deps) = std::fs::read_to_string(&vj)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v["dependencies"].as_array().cloned())
+    {
+        for d in &deps {
+            if let Some(n) = d["name"].as_str() {
+                keys.push(n.to_string());
+            }
+        }
     }
-    cfg.normalize();
+    let deps_path = output.join("cmake").join("deps.cmake");
+    if let Ok(text) = std::fs::read_to_string(&deps_path) {
+        let mut in_system = false;
+        for line in text.split('\n') {
+            if line.contains("# ---------- system ----------") {
+                in_system = true;
+                continue;
+            }
+            if in_system && (line.contains("# ----------") || line.contains("endif()")) {
+                break;
+            }
+            if let Some(idx) = in_system.then(|| line.find("find_package(")).flatten() {
+                let rest = &line[idx + "find_package(".len()..];
+                let name: String = rest
+                    .chars()
+                    .take_while(|c| !c.is_whitespace() && *c != ')')
+                    .collect();
+                if !name.is_empty() {
+                    keys.push(name);
+                }
+            }
+        }
+    }
+    keys
+}
 
-    let toml_path = output.join("project.toml");
-    std::fs::create_dir_all(toml_path.parent().unwrap())?;
-    let content = format!(
-        "# Generated by cmaketool\n{}",
-        toml::to_string_pretty(&cfg).context("序列化配置失败")?
-    );
-    std::fs::write(&toml_path, content)?;
-    println!("  ✓ {}", toml_path.display());
+/// 把多行块转为行列表（去掉末尾空行，供行级插入）。
+fn block_lines(block: &str) -> Vec<String> {
+    let mut v: Vec<String> = block.split('\n').map(String::from).collect();
+    while v.last().is_some_and(|l| l.is_empty()) {
+        v.pop();
+    }
+    v
+}
 
-    crate::generate::run(&cfg, output)
+/// 把新包追加到 cmake/deps.cmake（守卫内 + endfunction 前两锚点插入）。
+/// deps.cmake 不存在时全量创建并给 CMakeLists 打钩子。
+fn append_deps_block(output: &Path, new_pkgs: &[Package]) -> Result<()> {
+    let deps_path = output.join("cmake").join("deps.cmake");
+    if !deps_path.exists() {
+        let mut body = String::from(
+            "# Generated by cmaketool — 集中管理三方依赖\n# 用法: 在 CMakeLists.txt 中为每个 target 调用 cmt_setup_deps(<target>)\n\n",
+        );
+        body.push_str("function(cmt_setup_deps target)\n");
+        body.push_str(
+            "    # 全局依赖声明（首次调用时执行，避免重复 add_subdirectory/find_package）\n",
+        );
+        body.push_str("    if(NOT CMT_DEPS_GLOBALS_DONE)\n");
+        body.push_str(
+            "        set(CMT_DEPS_GLOBALS_DONE TRUE CACHE INTERNAL \"cmaketool deps globals initialized\")\n",
+        );
+        body.push_str(&crate::modules::render_deps_globals_block(new_pkgs));
+        body.push_str("    endif()\n\n");
+        body.push_str(&crate::modules::render_deps_target_block(new_pkgs));
+        body.push_str("endfunction()\n");
+        std::fs::create_dir_all(deps_path.parent().unwrap())?;
+        std::fs::write(
+            &deps_path,
+            format!(
+                "{}\n{body}{}",
+                crate::generate::REGION_BEGIN,
+                crate::generate::REGION_END
+            ),
+        )?;
+        println!("  ✓ {}", deps_path.display());
+        ensure_cmakelists_hook(output)?;
+        return Ok(());
+    }
+
+    let text = std::fs::read_to_string(&deps_path)?;
+    let lines: Vec<String> = text.split('\n').map(String::from).collect();
+    let bi = lines
+        .iter()
+        .position(|l| l.contains("if(NOT CMT_DEPS_GLOBALS_DONE)"));
+    let Some(bi) = bi else {
+        bail!("cmake/deps.cmake 结构无法识别，请重新运行 cmaketool init 全量重建");
+    };
+    let ei = lines[bi + 1..]
+        .iter()
+        .position(|l| l.contains("endif()"))
+        .map(|i| bi + 1 + i);
+    let Some(ei) = ei else {
+        bail!("cmake/deps.cmake 结构无法识别，请重新运行 cmaketool init 全量重建");
+    };
+    let fi = lines
+        .iter()
+        .position(|l| l.contains("endfunction"));
+    let Some(fi) = fi else {
+        bail!("cmake/deps.cmake 结构无法识别，请重新运行 cmaketool init 全量重建");
+    };
+
+    let globals = block_lines(&crate::modules::render_deps_globals_block(new_pkgs));
+    let target = block_lines(&crate::modules::render_deps_target_block(new_pkgs));
+    let mut out: Vec<String> = Vec::with_capacity(lines.len() + globals.len() + target.len());
+    for (i, line) in lines.iter().enumerate() {
+        if i == ei {
+            out.extend(globals.iter().cloned());
+        }
+        if i == fi {
+            out.extend(target.iter().cloned());
+        }
+        out.push(line.clone());
+    }
+    std::fs::write(&deps_path, out.join("\n"))?;
+    println!("  ✓ {}", deps_path.display());
+    Ok(())
+}
+
+/// fresh 场景：给 CMakeLists 插入 include(cmake/deps.cmake) 与每个 target 的 cmt_setup_deps(<name>)。
+fn ensure_cmakelists_hook(output: &Path) -> Result<()> {
+    let cmake_path = output.join("CMakeLists.txt");
+    let text = std::fs::read_to_string(&cmake_path)?;
+    let has_include = text.contains("include(cmake/deps.cmake)");
+    let mut out: Vec<String> = Vec::new();
+    for line in text.split('\n') {
+        out.push(line.to_string());
+        if !has_include && line.trim_start().starts_with("project(") {
+            out.push("include(cmake/deps.cmake)".to_string());
+        }
+        if let Some(name) = target_name_from_line(line)
+            && !name.starts_with("test_")
+            && !out.iter().any(|l| l == &format!("cmt_setup_deps({name})"))
+        {
+            out.push(format!("cmt_setup_deps({name})"));
+        }
+    }
+    std::fs::write(&cmake_path, out.join("\n"))?;
+    println!("  ✓ {}", cmake_path.display());
+    Ok(())
+}
+
+fn target_name_from_line(line: &str) -> Option<String> {
+    for kw in ["add_executable(", "add_library("] {
+        if let Some(idx) = line.find(kw) {
+            let rest = &line[idx + kw.len()..];
+            let name: String = rest
+                .chars()
+                .take_while(|c| !c.is_whitespace() && *c != ')')
+                .collect();
+            if !name.is_empty() {
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
+/// 把新 vcpkg 包合并进 vcpkg.json（按 port 去重，只写 name 字段）。
+fn merge_vcpkg_json(output: &Path, new_pkgs: &[Package]) -> Result<()> {
+    let vcpkg_pkgs: Vec<&Package> = new_pkgs
+        .iter()
+        .filter(|p| p.source == PkgSource::Vcpkg)
+        .collect();
+    if vcpkg_pkgs.is_empty() {
+        return Ok(());
+    }
+    let path = output.join("vcpkg.json");
+    let mut doc: serde_json::Value = if path.exists() {
+        serde_json::from_str(&std::fs::read_to_string(&path)?)?
+    } else {
+        serde_json::json!({ "dependencies": [] })
+    };
+    if !doc.is_object() {
+        doc = serde_json::json!({ "dependencies": [] });
+    }
+    let deps = doc["dependencies"].as_array_mut().unwrap();
+    for p in vcpkg_pkgs {
+        let port = p.port.clone().unwrap_or_else(|| p.name.clone());
+        if !deps.iter().any(|d| d["name"] == port) {
+            deps.push(serde_json::json!({ "name": port }));
+        }
+    }
+    std::fs::write(&path, serde_json::to_string_pretty(&doc)?)?;
+    println!("  ✓ {}", path.display());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{CustomDep, CustomIntegration};
+    use std::path::PathBuf;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("cmt-deps-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sys_pkg(name: &str) -> Package {
+        default_system_package(name)
+    }
+
+    fn custom_addsubdir_pkg(name: &str, target: &str) -> Package {
+        Package {
+            name: name.to_string(),
+            components: vec![],
+            link_name: None,
+            required: true,
+            source: PkgSource::Custom,
+            custom: Some(CustomDep {
+                integration: CustomIntegration::AddSubdirectory,
+                target: Some(target.to_string()),
+                ..Default::default()
+            }),
+            port: None,
+            features: vec![],
+            triplet: None,
+        }
+    }
+
+    fn vcpkg_pkg(name: &str) -> Package {
+        Package {
+            name: name.to_string(),
+            components: vec![],
+            link_name: None,
+            required: true,
+            source: PkgSource::Vcpkg,
+            custom: None,
+            port: Some(name.to_string()),
+            features: vec![],
+            triplet: None,
+        }
+    }
+
+    const SAMPLE_DEPS: &str = "\
+# ===== cmaketool 自动生成区域 BEGIN =====
+# Generated by cmaketool — 集中管理三方依赖
+# 用法: 在 CMakeLists.txt 中为每个 target 调用 cmt_setup_deps(<target>)
+
+function(cmt_setup_deps target)
+    # 全局依赖声明（首次调用时执行，避免重复 add_subdirectory/find_package）
+    if(NOT CMT_DEPS_GLOBALS_DONE)
+        set(CMT_DEPS_GLOBALS_DONE TRUE CACHE INTERNAL \"cmaketool deps globals initialized\")
+        # ---------- system ----------
+        find_package(Threads REQUIRED)
+
+    endif()
+
+    # ---------- target 依赖配置 ----------
+    target_include_directories(${target} PRIVATE third_party/eigen/include)
+    target_link_libraries(${target} PRIVATE Threads::Threads)
+endfunction()
+# ===== cmaketool 自动生成区域 END =====
+";
+
+    #[test]
+    fn deps_append_adds_globals_and_target() {
+        let dir = temp_dir("append1");
+        std::fs::create_dir_all(dir.join("cmake")).unwrap();
+        std::fs::write(dir.join("cmake/deps.cmake"), SAMPLE_DEPS).unwrap();
+
+        append_deps_block(&dir, &[custom_addsubdir_pkg("zlib", "zlibstatic")]).unwrap();
+
+        let text = std::fs::read_to_string(dir.join("cmake/deps.cmake")).unwrap();
+        assert!(text.contains("find_package(Threads REQUIRED)"));
+        assert!(text.contains("add_subdirectory(third_party/zlib/.)"));
+        assert!(text.contains("target_link_libraries(${target} PRIVATE Threads::Threads)"));
+        assert!(text.contains("target_link_libraries(${target} PRIVATE zlibstatic)"));
+        assert!(text.ends_with("# ===== cmaketool 自动生成区域 END =====\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deps_append_fresh_creates_and_hooks() {
+        let dir = temp_dir("fresh");
+        let cmake = "\
+# Generated by cmaketool v0.1.0
+
+cmake_minimum_required(VERSION 3.20)
+project(fresh VERSION 1.0.0 LANGUAGES CXX)
+
+# target: fresh
+add_executable(fresh src/main.cpp)
+
+# target: test_smoke
+add_executable(test_smoke tests/test.cpp)
+";
+        std::fs::write(dir.join("CMakeLists.txt"), cmake).unwrap();
+
+        append_deps_block(&dir, &[sys_pkg("OpenMP")]).unwrap();
+
+        let deps = std::fs::read_to_string(dir.join("cmake/deps.cmake")).unwrap();
+        assert!(deps.contains("find_package(OpenMP REQUIRED)"));
+        assert!(deps.contains("function(cmt_setup_deps target)"));
+
+        let text = std::fs::read_to_string(dir.join("CMakeLists.txt")).unwrap();
+        assert!(text.contains("include(cmake/deps.cmake)"));
+        assert!(text.contains("cmt_setup_deps(fresh)"));
+        assert!(!text.contains("cmt_setup_deps(test_smoke)"));
+        // include 在 project 行之后
+        let proj = text.find("project(fresh").unwrap();
+        let inc = text.find("include(cmake/deps.cmake)").unwrap();
+        assert!(proj < inc);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deps_append_dedup() {
+        let dir = temp_dir("dedup");
+        std::fs::create_dir_all(dir.join("third_party/zlib")).unwrap();
+        std::fs::create_dir_all(dir.join("cmake")).unwrap();
+        std::fs::write(dir.join("cmake/deps.cmake"), SAMPLE_DEPS).unwrap();
+        std::fs::write(dir.join("vcpkg.json"), "{\"dependencies\":[{\"name\":\"fmt\"}]}").unwrap();
+
+        let keys = detect_existing_deps(&dir);
+        assert!(keys.contains(&"zlib".to_string()));
+        assert!(keys.contains(&"fmt".to_string()));
+        assert!(keys.contains(&"Threads".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deps_append_missing_anchors_bail() {
+        let dir = temp_dir("nofn");
+        std::fs::create_dir_all(dir.join("cmake")).unwrap();
+        std::fs::write(
+            dir.join("cmake/deps.cmake"),
+            "function(cmt_setup_deps target)\n    if(NOT CMT_DEPS_GLOBALS_DONE)\n",
+        )
+        .unwrap();
+        assert!(append_deps_block(&dir, &[sys_pkg("OpenMP")]).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_vcpkg_json_dedup() {
+        let dir = temp_dir("vj");
+        std::fs::write(
+            dir.join("vcpkg.json"),
+            "{\"dependencies\":[{\"name\":\"fmt\"}]}",
+        )
+        .unwrap();
+        merge_vcpkg_json(&dir, &[vcpkg_pkg("fmt"), vcpkg_pkg("boost")]).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("vcpkg.json")).unwrap()).unwrap();
+        let deps = v["dependencies"].as_array().unwrap();
+        assert_eq!(deps.len(), 2);
+        assert_eq!(deps[0]["name"], "fmt");
+        assert_eq!(deps[1]["name"], "boost");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
