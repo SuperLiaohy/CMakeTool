@@ -29,36 +29,9 @@ pub fn custom_dir() -> PathBuf {
     repo_root().join("custom")
 }
 
-/// vcpkg 根目录：优先 `VCPKG_ROOT` 环境变量，否则检查常见位置（$HOME/vcpkg、$HOME/.vcpkg）。
-pub fn vcpkg_root() -> Option<PathBuf> {
-    std::env::var_os("VCPKG_ROOT")
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            let home = std::env::var_os("HOME").map(PathBuf::from)?;
-            [home.join("vcpkg"), home.join(".vcpkg")]
-                .into_iter()
-                .find(|cand| cand.is_dir())
-        })
-}
-
-/// 扫描 `<vcpkg_root>/ports/*/` 目录名（排序），vcpkg 不可用或 ports 目录缺失时返回空。
-pub fn vcpkg_ports() -> Vec<String> {
-    let Some(root) = vcpkg_root() else {
-        return vec![];
-    };
-    let Ok(rd) = std::fs::read_dir(root.join("ports")) else {
-        return vec![];
-    };
-    let mut names: Vec<String> = rd
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
-        .filter(|n| !n.starts_with('.'))
-        .collect();
-    names.sort();
-    names
+/// vcpkg 规则目录：<root>/vcpkg
+pub fn vcpkg_dir() -> PathBuf {
+    repo_root().join("vcpkg")
 }
 
 /// 单条 custom 规则（对应 <root>/custom/<pkg>/cmaketool.toml）。
@@ -139,6 +112,35 @@ impl CustomRule {
     }
 }
 
+/// 单条 vcpkg 规则（对应 <root>/vcpkg/<pkg>/cmaketool.toml）。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct VcpkgRule {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub port: Option<String>,
+    #[serde(default)]
+    pub link_name: Option<String>,
+    #[serde(default)]
+    pub features: Vec<String>,
+    #[serde(default)]
+    pub triplet: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
+impl VcpkgRule {
+    /// 读取 `<dir>/cmaketool.toml` 并解析为规则。
+    pub fn load(dir: &Path) -> Result<VcpkgRule> {
+        let path = dir.join("cmaketool.toml");
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("读取规则文件失败: {}", path.display()))?;
+        toml::from_str(&text)
+            .with_context(|| format!("解析规则文件失败: {}", path.display()))
+    }
+}
+
 /// 把规则包的 `<src_dir>/src/` 递归复制到 `<dest_dir>/third_party/<rule.name>/`，
 /// 并把 cmaketool.toml 一并复制（溯源）。
 /// 目标已存在时跳过，不覆盖（幂等）。
@@ -175,21 +177,28 @@ fn copy_dir_recursive(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 列出 custom 目录下所有包目录（排序，忽略隐藏/非目录项）。
-/// custom 目录不存在时返回空。
-fn package_dirs() -> Result<Vec<PathBuf>> {
-    let root = custom_dir();
+/// 列出某规则根目录下的包目录（排序，忽略隐藏/非目录项）。
+/// 目录不存在时返回空。
+fn rule_dirs(root: &Path) -> Result<Vec<PathBuf>> {
     if !root.is_dir() {
         return Ok(vec![]);
     }
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&root)
-        .with_context(|| format!("读取 custom 目录失败: {}", root.display()))?
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(root)
+        .with_context(|| format!("读取规则目录失败: {}", root.display()))?
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|p| p.is_dir())
         .collect();
     dirs.sort();
     Ok(dirs)
+}
+
+fn package_dirs() -> Result<Vec<PathBuf>> {
+    rule_dirs(&custom_dir())
+}
+
+fn vcpkg_package_dirs() -> Result<Vec<PathBuf>> {
+    rule_dirs(&vcpkg_dir())
 }
 
 /// 扫描中心仓库所有 custom 包规则。
@@ -210,41 +219,111 @@ pub fn discover() -> Result<Vec<(PathBuf, CustomRule)>> {
     Ok(out)
 }
 
-/// 校验中心仓库所有 custom 规则，打印每包 `✓ name` / `✗ name: 原因`。
-/// 任一包校验失败即返回 Err（命令以非零退出码结束）。
-pub fn validate_rules() -> Result<()> {
-    let root = custom_dir();
-    let dirs = package_dirs()?;
-    if dirs.is_empty() {
-        println!("中心仓库中没有可校验的 custom 包（仓库目录: {}）", root.display());
-        return Ok(());
-    }
-    let mut any_failed = false;
-    for dir in dirs {
-        let dir_name = dir
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default();
+/// 扫描中心仓库所有 vcpkg 包规则（跳过缺失 cmaketool.toml 或解析失败的目录）。
+pub fn discover_vcpkg() -> Result<Vec<(PathBuf, VcpkgRule)>> {
+    let mut out = Vec::new();
+    for dir in vcpkg_package_dirs()? {
         if !dir.join("cmaketool.toml").is_file() {
-            println!("⚠ {dir_name}: 缺少 cmaketool.toml，已跳过");
             continue;
         }
-        match CustomRule::load(&dir) {
-            Err(e) => {
-                println!("✗ {dir_name}: 规则解析失败 — {e:#}");
-                any_failed = true;
-            }
-            Ok(rule) => match check_rule(&rule, &dir) {
-                Ok(()) => println!("✓ {}", rule.name),
-                Err(reason) => {
-                    println!("✗ {}: {reason}", rule.name);
-                    any_failed = true;
-                }
-            },
+        match VcpkgRule::load(&dir) {
+            Ok(rule) => out.push((dir, rule)),
+            Err(_) => continue, // 静默跳过，validate 会报告解析失败
         }
     }
+    Ok(out)
+}
+
+/// 校验中心仓库所有 custom 与 vcpkg 规则，打印每包 `✓ name` / `✗ name: 原因`。
+/// 任一包校验失败即返回 Err（命令以非零退出码结束）。
+pub fn validate_rules() -> Result<()> {
+    let mut any_failed = false;
+
+    println!("== custom 校验 ==");
+    let custom_dirs = package_dirs()?;
+    if custom_dirs.is_empty() {
+        println!("  无 custom 包（仓库目录: {}）", custom_dir().display());
+    } else {
+        for dir in custom_dirs {
+            match load_checked(&dir, CustomRule::load) {
+                LoadOutcome::Missing => {
+                    println!("⚠ {}: 缺少 cmaketool.toml，已跳过", dir_name(&dir));
+                }
+                LoadOutcome::ParseErr(e) => {
+                    println!("✗ {}: 规则解析失败 — {e:#}", dir_name(&dir));
+                    any_failed = true;
+                }
+                LoadOutcome::Loaded(rule) => match check_rule(&rule, &dir) {
+                    Ok(()) => println!("✓ {}", rule.name),
+                    Err(reason) => {
+                        println!("✗ {}: {reason}", rule.name);
+                        any_failed = true;
+                    }
+                },
+            }
+        }
+    }
+
+    println!("== vcpkg 校验 ==");
+    let vcpkg_dirs = vcpkg_package_dirs()?;
+    if vcpkg_dirs.is_empty() {
+        println!("  无 vcpkg 包（仓库目录: {}）", vcpkg_dir().display());
+    } else {
+        for dir in vcpkg_dirs {
+            match load_checked(&dir, VcpkgRule::load) {
+                LoadOutcome::Missing => {
+                    println!("⚠ {}: 缺少 cmaketool.toml，已跳过", dir_name(&dir));
+                }
+                LoadOutcome::ParseErr(e) => {
+                    println!("✗ {}: 规则解析失败 — {e:#}", dir_name(&dir));
+                    any_failed = true;
+                }
+                LoadOutcome::Loaded(rule) => match check_vcpkg_rule(&rule, &dir) {
+                    Ok(()) => println!("✓ {}", rule.name),
+                    Err(reason) => {
+                        println!("✗ {}: {reason}", rule.name);
+                        any_failed = true;
+                    }
+                },
+            }
+        }
+    }
+
     if any_failed {
-        bail!("存在校验失败的 custom 规则");
+        bail!("存在校验失败的规则");
+    }
+    Ok(())
+}
+
+enum LoadOutcome<T> {
+    Missing,
+    ParseErr(anyhow::Error),
+    Loaded(T),
+}
+
+fn load_checked<T>(dir: &Path, load: fn(&Path) -> Result<T>) -> LoadOutcome<T> {
+    if !dir.join("cmaketool.toml").is_file() {
+        return LoadOutcome::Missing;
+    }
+    match load(dir) {
+        Ok(rule) => LoadOutcome::Loaded(rule),
+        Err(e) => LoadOutcome::ParseErr(e),
+    }
+}
+
+fn dir_name(dir: &Path) -> String {
+    dir.file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+/// 单条 vcpkg 规则校验：name 非空（否则失败），name 与目录名不一致时告警。
+fn check_vcpkg_rule(rule: &VcpkgRule, dir: &Path) -> Result<(), String> {
+    if rule.name.trim().is_empty() {
+        return Err("name 不能为空".to_string());
+    }
+    if rule.name != dir_name(dir) {
+        println!("⚠ {}: 规则 name 与目录名不一致（{}）", rule.name, dir_name(dir));
     }
     Ok(())
 }
@@ -327,21 +406,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vcpkg_root_prefers_env_var() {
-        let base = std::env::temp_dir().join("cmt-vcpkg-test-root");
+    fn discover_vcpkg_scans_repo() {
+        let base = std::env::temp_dir().join("cmt-vcpkg-test-repo");
         let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(base.join("ports/zlip")).unwrap();
-        std::fs::create_dir_all(base.join("ports/boost")).unwrap();
-        std::fs::create_dir_all(base.join("ports").join(".cache")).unwrap();
-        std::fs::write(base.join("ports/not-a-port.txt"), "x").unwrap();
-        // SAFETY: 测试中唯一修改 VCPKG_ROOT 的线程，无其他测试读取该变量。
-        unsafe { std::env::set_var("VCPKG_ROOT", &base) };
+        std::fs::create_dir_all(base.join("vcpkg/fmt")).unwrap();
+        std::fs::create_dir_all(base.join("vcpkg/boost")).unwrap();
+        std::fs::create_dir_all(base.join("vcpkg/stray")).unwrap();
+        std::fs::write(
+            base.join("vcpkg/fmt/cmaketool.toml"),
+            "name = \"fmt\"\nport = \"fmt\"\nfeatures = [\"unicode\"]\ntriplet = \"x64-linux\"\n",
+        )
+        .unwrap();
+        std::fs::write(base.join("vcpkg/boost/cmaketool.toml"), "name = \"boost\"\n").unwrap();
+        // SAFETY: 测试中唯一修改 CMAKETOOL_LOCAL 的线程，无其他测试读取该变量。
+        unsafe { std::env::set_var("CMAKETOOL_LOCAL", &base) };
 
-        assert_eq!(vcpkg_root().as_deref(), Some(base.as_path()));
-        assert_eq!(vcpkg_ports(), vec!["boost", "zlip"]);
+        let rules = discover_vcpkg().unwrap();
+        let names: Vec<String> = rules.iter().map(|(_, r)| r.name.clone()).collect();
+        assert_eq!(names, vec!["boost", "fmt"]);
+
+        let (_, fmt) = &rules[1];
+        assert_eq!(fmt.port.as_deref(), Some("fmt"));
+        assert_eq!(fmt.features, vec!["unicode"]);
+        assert_eq!(fmt.triplet.as_deref(), Some("x64-linux"));
 
         // SAFETY: 与 set_var 对称，测试结束清理。
-        unsafe { std::env::remove_var("VCPKG_ROOT") };
+        unsafe { std::env::remove_var("CMAKETOOL_LOCAL") };
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn vcpkg_rule_load_requires_name() {
+        let base = std::env::temp_dir().join("cmt-vcpkg-load-test");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(
+            base.join("cmaketool.toml"),
+            "description = \"无 name 应解析失败\"\n",
+        )
+        .unwrap();
+        assert!(VcpkgRule::load(&base).is_err());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

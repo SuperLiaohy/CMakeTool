@@ -161,37 +161,43 @@ pub fn run(name_hint: Option<&str>, output: &Path, reset: bool) -> Result<()> {
                 }
             }
             1 => {
-                let Some(root) = crate::repo::vcpkg_root() else {
-                    println!("未找到 vcpkg，可用 VCPKG_ROOT 环境变量指定");
-                    continue;
-                };
-                let ports = crate::repo::vcpkg_ports();
-                if ports.is_empty() {
-                    println!("vcpkg ports 目录为空: {}", root.join("ports").display());
+                let rules = crate::repo::discover_vcpkg()?;
+                if rules.is_empty() {
+                    println!(
+                        "中心仓库中没有 vcpkg 包，可用环境变量 CMAKETOOL_LOCAL 指定仓库位置"
+                    );
                     continue;
                 }
-                let defaults: Vec<bool> = ports
+                let items: Vec<String> = rules
                     .iter()
-                    .map(|port| {
-                        packages.iter().any(|p| {
-                            p.source == PkgSource::Vcpkg
-                                && (p.port.as_deref() == Some(port.as_str()) || p.name == *port)
-                        })
+                    .map(|(_, r)| match r.description.as_deref() {
+                        Some(d) if !d.is_empty() => format!("{} ({d})", r.name),
+                        _ => r.name.clone(),
+                    })
+                    .collect();
+                let defaults: Vec<bool> = rules
+                    .iter()
+                    .map(|(_, r)| {
+                        packages
+                            .iter()
+                            .any(|p| p.source == PkgSource::Vcpkg && p.name == r.name)
                     })
                     .collect();
                 let sel_idx = MultiSelect::new()
-                    .with_prompt("选择 vcpkg 端口（空格多选，回车确认）")
-                    .items(&ports)
+                    .with_prompt("选择 vcpkg 包（空格多选，回车确认）")
+                    .items(&items)
                     .defaults(&defaults)
                     .interact()?;
-                let sel: Vec<String> = sel_idx.iter().map(|&i| ports[i].clone()).collect();
-                packages.retain(|p| p.source != PkgSource::Vcpkg || sel.contains(&p.name));
-                for port in &sel {
+                let sel_names: Vec<String> =
+                    sel_idx.iter().map(|&i| rules[i].1.name.clone()).collect();
+                packages.retain(|p| p.source != PkgSource::Vcpkg || sel_names.contains(&p.name));
+                for &i in &sel_idx {
+                    let rule = &rules[i].1;
                     if !packages
                         .iter()
-                        .any(|p| p.source == PkgSource::Vcpkg && p.name == *port)
+                        .any(|p| p.source == PkgSource::Vcpkg && p.name == rule.name)
                     {
-                        packages.push(existing_vcpkg_package(ex, port));
+                        packages.push(package_from_vcpkg_rule(rule));
                     }
                 }
             }
@@ -375,24 +381,18 @@ fn existing_package(ex: Option<&Config>, name: &str) -> Package {
         })
 }
 
-fn existing_vcpkg_package(ex: Option<&Config>, port: &str) -> Package {
-    ex.and_then(|c| {
-        c.packages
-            .iter()
-            .find(|p| p.source == PkgSource::Vcpkg && p.name == port)
-    })
-    .cloned()
-    .unwrap_or(Package {
-        name: port.to_string(),
+fn package_from_vcpkg_rule(rule: &crate::repo::VcpkgRule) -> Package {
+    Package {
+        name: rule.name.clone(),
         components: vec![],
-        link_name: None,
+        link_name: rule.link_name.clone(),
         required: true,
         source: PkgSource::Vcpkg,
         custom: None,
-        port: Some(port.to_string()),
-        features: vec![],
-        triplet: None,
-    })
+        port: Some(rule.port.clone().unwrap_or_else(|| rule.name.clone())),
+        features: rule.features.clone(),
+        triplet: rule.triplet.clone(),
+    }
 }
 
 fn package_from_rule(rule: &crate::repo::CustomRule) -> Package {
