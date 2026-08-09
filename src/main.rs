@@ -2,6 +2,7 @@ mod config;
 mod generate;
 mod interactive;
 mod modules;
+mod repo;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -84,6 +85,10 @@ enum Command {
     },
     /// 列出可用 cmake 模块
     ListModules,
+    /// 列出中心仓库中的 custom 包
+    ListCustom,
+    /// 校验中心仓库 custom 规则
+    Validate,
 }
 
 struct NewArgs {
@@ -156,6 +161,8 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Command::ListCustom => repo::list_custom(),
+        Command::Validate => repo::validate_rules(),
     }
 }
 
