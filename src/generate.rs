@@ -363,8 +363,13 @@ fn prebuilt_lines(t: &Target, pkg_name: &str, cfg: &Config) -> String {
     };
     let mut s = String::new();
     if let Some(inc) = dep.include_dir.as_deref() {
+        let path = if inc.is_empty() || inc == "." {
+            format!("third_party/{pkg_name}")
+        } else {
+            format!("third_party/{pkg_name}/{inc}")
+        };
         s.push_str(&format!(
-            "target_include_directories({} PRIVATE third_party/{pkg_name}/{inc})\n",
+            "target_include_directories({} PRIVATE {path})\n",
             t.name
         ));
     }
