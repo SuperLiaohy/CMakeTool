@@ -2,7 +2,7 @@ use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
 
 use crate::config::{
-    Config, CustomDep, CustomIntegration, Package, PkgSource, Target, TargetKind, Toolchain,
+    Config, CustomIntegration, Package, PkgSource, Target, TargetKind, Toolchain,
 };
 
 pub(crate) fn is_system(pk: &Package) -> bool {
@@ -16,7 +16,8 @@ pub(crate) fn deps_module_active(cfg: &Config) -> bool {
         && (cfg.packages.iter().any(is_system)
             || cfg.packages.iter().any(|p| {
                 p.source == PkgSource::Custom
-                    && custom_dep(cfg, &p.name)
+                    && p.custom
+                        .as_ref()
                         .map(|d| d.integration != CustomIntegration::Prebuilt)
                         .unwrap_or(false)
             })
@@ -153,7 +154,7 @@ fn render_cmakelists(cfg: &Config, use_deps_module: bool) -> String {
         if !custom_pkgs.is_empty() {
             s.push_str("# ---------- 第三方依赖 ----------\n");
             for pk in &custom_pkgs {
-                s.push_str(&custom_dep_block(pk, cfg));
+                s.push_str(&custom_dep_block(pk));
             }
             s.push('\n');
         }
@@ -286,17 +287,29 @@ fn render_target(t: &Target, cfg: &Config) -> String {
     } else {
         let mut links: Vec<String> = Vec::new();
         links.extend(t.link_libs.iter().cloned());
-        let mut custom_targets = custom_link_targets(cfg, t).into_iter();
-        for p in &t.link_packages {
-            if is_custom(cfg, p) {
-                if let Some(CustomIntegration::Prebuilt) = custom_dep(cfg, p).map(|d| d.integration)
-                {
-                    s.push_str(&prebuilt_lines(&t.name, p, cfg));
-                } else if let Some(tgt) = custom_targets.next() {
-                    links.push(tgt);
+        for name in &t.link_packages {
+            match cfg.packages.iter().find(|p| &p.name == name) {
+                Some(pk) => {
+                    if pk.source == PkgSource::Custom {
+                        let is_prebuilt = pk
+                            .custom
+                            .as_ref()
+                            .map(|d| d.integration == CustomIntegration::Prebuilt)
+                            .unwrap_or(false);
+                        if is_prebuilt {
+                            s.push_str(&prebuilt_lines(&t.name, pk));
+                        } else if let Some(dep) = pk.custom.as_ref() {
+                            links.push(dep.target.clone().unwrap_or_else(|| pk.name.clone()));
+                        }
+                    } else {
+                        links.push(format!(
+                            "{}::{}",
+                            pk.name,
+                            pk.link_name.clone().unwrap_or_else(|| pk.name.clone())
+                        ));
+                    }
                 }
-            } else {
-                links.push(format!("{}::{}", p, link_name(cfg, p)));
+                None => links.push(format!("{name}::{name}")),
             }
         }
         if !links.is_empty() {
@@ -314,49 +327,9 @@ fn render_target(t: &Target, cfg: &Config) -> String {
     s
 }
 
-fn link_name(cfg: &Config, name: &str) -> String {
-    cfg.packages
-        .iter()
-        .find(|p| p.name == name)
-        .and_then(|p| p.link_name.clone())
-        .unwrap_or_else(|| name.to_string())
-}
-
-fn is_custom(cfg: &Config, name: &str) -> bool {
-    cfg.packages
-        .iter()
-        .find(|p| p.name == name)
-        .map(|p| p.source == PkgSource::Custom)
-        .unwrap_or(false)
-}
-
-/// 按包名查找 Package.custom 配置。
-pub(crate) fn custom_dep<'a>(cfg: &'a Config, name: &str) -> Option<&'a CustomDep> {
-    cfg.packages
-        .iter()
-        .find(|p| p.name == name && p.source == PkgSource::Custom)
-        .and_then(|p| p.custom.as_ref())
-}
-
-/// custom 包（AddSubdirectory/FetchContent）在 target_link_libraries 中链接的 CMake target。
-/// Prebuilt 不在此列（其 include/lib/define 单独输出）。
-fn custom_link_targets(cfg: &Config, t: &Target) -> Vec<String> {
-    t.link_packages
-        .iter()
-        .filter(|p| is_custom(cfg, p))
-        .filter_map(|p| {
-            let dep = custom_dep(cfg, p)?;
-            if dep.integration == CustomIntegration::Prebuilt {
-                return None;
-            }
-            Some(dep.target.clone().unwrap_or_else(|| p.clone()))
-        })
-        .collect()
-}
-
-/// 主 CMakeLists 中 custom 包的集成文本。
-pub(crate) fn custom_dep_block(pk: &Package, cfg: &Config) -> String {
-    let Some(dep) = custom_dep(cfg, &pk.name) else {
+/// 主 CMakeLists 中 custom 包的集成文本（包驱动，从 pk.custom 取配置）。
+pub(crate) fn custom_dep_block(pk: &Package) -> String {
+    let Some(dep) = pk.custom.as_ref() else {
         return String::new();
     };
     match dep.integration {
@@ -389,11 +362,12 @@ pub(crate) fn custom_dep_block(pk: &Package, cfg: &Config) -> String {
 }
 
 /// prebuilt 集成在 target 上输出的 include/lib/define 行（target 名可参数化，
-/// 供 render_target 传具体 target 名、modules.rs 传 ${target}）。
-pub(crate) fn prebuilt_lines(target_name: &str, pkg_name: &str, cfg: &Config) -> String {
-    let Some(dep) = custom_dep(cfg, pkg_name) else {
+/// 供 render_target 传具体 target 名、modules.rs 传 ${target}；配置从 pk.custom 取）。
+pub(crate) fn prebuilt_lines(target_name: &str, pk: &Package) -> String {
+    let Some(dep) = pk.custom.as_ref() else {
         return String::new();
     };
+    let pkg_name = &pk.name;
     let mut s = String::new();
     if let Some(inc) = dep.include_dir.as_deref() {
         let path = if inc.is_empty() || inc == "." {
@@ -420,12 +394,13 @@ pub(crate) fn prebuilt_lines(target_name: &str, pkg_name: &str, cfg: &Config) ->
     s
 }
 
-/// 所有声明依赖包的链接目标（非 prebuilt custom → target 或 name；system/vcpkg → name::link_name）。
-pub(crate) fn all_dep_links(cfg: &Config) -> Vec<String> {
+/// 给定包列表的链接目标（非 prebuilt custom → target 或 name；system/vcpkg → name::link_name）。
+/// 包驱动：直接遍历传入的包切片，不依赖完整 Config 查表。
+pub(crate) fn all_dep_links(pkgs: &[Package]) -> Vec<String> {
     let mut links = Vec::new();
-    for p in &cfg.packages {
-        if is_custom(cfg, &p.name) {
-            let Some(dep) = custom_dep(cfg, &p.name) else {
+    for p in pkgs {
+        if p.source == PkgSource::Custom {
+            let Some(dep) = p.custom.as_ref() else {
                 continue;
             };
             if dep.integration == CustomIntegration::Prebuilt {
@@ -433,7 +408,11 @@ pub(crate) fn all_dep_links(cfg: &Config) -> Vec<String> {
             }
             links.push(dep.target.clone().unwrap_or_else(|| p.name.clone()));
         } else {
-            links.push(format!("{}::{}", p.name, link_name(cfg, &p.name)));
+            links.push(format!(
+                "{}::{}",
+                p.name,
+                p.link_name.clone().unwrap_or_else(|| p.name.clone())
+            ));
         }
     }
     links

@@ -1,6 +1,6 @@
 use crate::config::{Config, CustomIntegration, Package, PkgSource};
 use crate::generate::{
-    all_dep_links, custom_dep, custom_dep_block, deps_module_active, find_package_line, is_system,
+    all_dep_links, custom_dep_block, deps_module_active, find_package_line, is_system,
     prebuilt_lines, vcpkg_find_package_line,
 };
 
@@ -32,70 +32,9 @@ pub fn content(name: &str, cfg: &Config) -> Option<String> {
             s.push_str(
                 "        set(CMT_DEPS_GLOBALS_DONE TRUE CACHE INTERNAL \"cmaketool deps globals initialized\")\n",
             );
-
-            let system_pkgs: Vec<&Package> =
-                cfg.packages.iter().filter(|p| is_system(p)).collect();
-            if !system_pkgs.is_empty() {
-                s.push_str("        # ---------- system ----------\n");
-                for pk in &system_pkgs {
-                    s.push_str(&indent_with(&find_package_line(pk), "        "));
-                }
-                s.push('\n');
-            }
-
-            let custom_pkgs: Vec<&Package> = cfg
-                .packages
-                .iter()
-                .filter(|p| p.source == PkgSource::Custom)
-                .collect();
-            if !custom_pkgs.is_empty() {
-                s.push_str("        # ---------- custom ----------\n");
-                for pk in &custom_pkgs {
-                    s.push_str(&indent_with(&custom_dep_block(pk, cfg), "        "));
-                }
-                s.push('\n');
-            }
-
-            let vcpkg_pkgs: Vec<&Package> = cfg
-                .packages
-                .iter()
-                .filter(|p| p.source == PkgSource::Vcpkg)
-                .collect();
-            if !vcpkg_pkgs.is_empty() {
-                s.push_str("        # ---------- vcpkg ----------\n");
-                for pk in &vcpkg_pkgs {
-                    s.push_str(&indent_with(&vcpkg_find_package_line(pk), "        "));
-                }
-                s.push('\n');
-            }
-
+            s.push_str(&render_deps_globals_block(&cfg.packages));
             s.push_str("    endif()\n\n");
-
-            let prebuilt_body: String = cfg
-                .packages
-                .iter()
-                .filter(|p| {
-                    p.source == PkgSource::Custom
-                        && custom_dep(cfg, &p.name)
-                            .map(|d| d.integration == CustomIntegration::Prebuilt)
-                            .unwrap_or(false)
-                })
-                .map(|p| prebuilt_lines("${target}", &p.name, cfg))
-                .collect();
-            let dep_links = all_dep_links(cfg);
-            if !prebuilt_body.is_empty() || !dep_links.is_empty() {
-                s.push_str("    # ---------- target 依赖配置 ----------\n");
-                if !prebuilt_body.is_empty() {
-                    s.push_str(&indent(&prebuilt_body));
-                }
-                if !dep_links.is_empty() {
-                    s.push_str(&indent(&format!(
-                        "target_link_libraries(${{target}} PRIVATE {})\n",
-                        dep_links.join(" ")
-                    )));
-                }
-            }
-
+            s.push_str(&render_deps_target_block(&cfg.packages));
             s.push_str("endfunction()\n");
             Some(s)
         }
@@ -130,8 +69,72 @@ endfunction()
     .to_string()
 }
 
+/// 渲染 cmt_setup_deps 函数守卫内的全局依赖声明块（system/custom/vcpkg 三段，8 空格缩进）。
+/// 包驱动：接收包切片，内部按 source 分类渲染；无包段跳过。
+pub(crate) fn render_deps_globals_block(pkgs: &[Package]) -> String {
+    let mut s = String::new();
+    let system_pkgs: Vec<&Package> = pkgs.iter().filter(|p| is_system(p)).collect();
+    if !system_pkgs.is_empty() {
+        s.push_str("        # ---------- system ----------\n");
+        for pk in &system_pkgs {
+            s.push_str(&indent_with(&find_package_line(pk), "        "));
+        }
+        s.push('\n');
+    }
+
+    let custom_pkgs: Vec<&Package> = pkgs.iter().filter(|p| p.source == PkgSource::Custom).collect();
+    if !custom_pkgs.is_empty() {
+        s.push_str("        # ---------- custom ----------\n");
+        for pk in &custom_pkgs {
+            s.push_str(&indent_with(&custom_dep_block(pk), "        "));
+        }
+        s.push('\n');
+    }
+
+    let vcpkg_pkgs: Vec<&Package> = pkgs.iter().filter(|p| p.source == PkgSource::Vcpkg).collect();
+    if !vcpkg_pkgs.is_empty() {
+        s.push_str("        # ---------- vcpkg ----------\n");
+        for pk in &vcpkg_pkgs {
+            s.push_str(&indent_with(&vcpkg_find_package_line(pk), "        "));
+        }
+        s.push('\n');
+    }
+    s
+}
+
+/// 渲染 cmt_setup_deps 函数内的 target 依赖配置段（4 空格缩进）。
+/// 包驱动：prebuilt 包的 include/lib/define 行 + 一条 target_link_libraries。
+pub(crate) fn render_deps_target_block(pkgs: &[Package]) -> String {
+    let prebuilt_body: String = pkgs
+        .iter()
+        .filter(|p| {
+            p.source == PkgSource::Custom
+                && p.custom
+                    .as_ref()
+                    .map(|d| d.integration == CustomIntegration::Prebuilt)
+                    .unwrap_or(false)
+        })
+        .map(|p| prebuilt_lines("${target}", p))
+        .collect();
+    let dep_links = all_dep_links(pkgs);
+    if prebuilt_body.is_empty() && dep_links.is_empty() {
+        return String::new();
+    }
+    let mut s = String::from("    # ---------- target 依赖配置 ----------\n");
+    if !prebuilt_body.is_empty() {
+        s.push_str(&indent(&prebuilt_body));
+    }
+    if !dep_links.is_empty() {
+        s.push_str(&indent(&format!(
+            "target_link_libraries(${{target}} PRIVATE {})\n",
+            dep_links.join(" ")
+        )));
+    }
+    s
+}
+
 /// 给多行文本每行加指定前缀缩进（保留末尾换行）。
-fn indent_with(text: &str, pad: &str) -> String {
+pub(crate) fn indent_with(text: &str, pad: &str) -> String {
     let mut out: String = text
         .lines()
         .map(|l| format!("{pad}{l}"))
