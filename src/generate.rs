@@ -147,7 +147,12 @@ fn render_cmakelists(cfg: &Config, use_deps_module: bool) -> String {
     if cfg.packages.iter().any(|p| p.source == PkgSource::Vcpkg) {
         s.push_str("# ---------- vcpkg 依赖 ----------\n");
         s.push_str("# 使用 vcpkg manifest 模式，依赖声明见 vcpkg.json\n");
-        s.push_str("# 配置时请使用 CMakePresets.json 的 default preset 以启用 vcpkg 工具链\n\n");
+        s.push_str("# 配置时请使用 CMakePresets.json 的 default preset 以启用 vcpkg 工具链\n");
+        for pk in cfg.packages.iter().filter(|p| p.source == PkgSource::Vcpkg) {
+            let port = pk.port.as_deref().unwrap_or(&pk.name);
+            s.push_str(&format!("find_package({port} CONFIG REQUIRED)\n"));
+        }
+        s.push('\n');
     }
 
     let includable: Vec<&str> = p
@@ -155,6 +160,7 @@ fn render_cmakelists(cfg: &Config, use_deps_module: bool) -> String {
         .iter()
         .map(|m| m.as_str())
         .filter(|m| *m != "toolchain")
+        .filter(|m| *m != "deps" || cfg.packages.iter().any(is_system))
         .collect();
     if !includable.is_empty() {
         s.push_str("# ---------- 模块 ----------\n");
@@ -818,12 +824,12 @@ mod tests {
     }
 
     #[test]
-    fn vcpkg_manifest_and_no_find_package() {
+    fn vcpkg_manifest_and_find_package() {
         let cfg = cfg_with(vec![vcpkg_pkg("fmt")], vec!["fmt"]);
         let text = cmake(&cfg);
         assert!(text.contains("vcpkg manifest"));
         assert!(text.contains("vcpkg.json"));
-        assert!(!text.contains("find_package(fmt"));
+        assert!(text.contains("find_package(fmt CONFIG REQUIRED)"));
         assert!(!text.contains("add_subdirectory(third_party/fmt"));
         assert!(text.contains("target_link_libraries(demo PRIVATE fmt::fmt)"));
 

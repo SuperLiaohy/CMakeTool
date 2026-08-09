@@ -72,13 +72,66 @@ pub enum PkgSource {
     Vcpkg,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CustomIntegration {
     #[default]
     AddSubdirectory,
     Prebuilt,
     FetchContent,
+}
+
+/// 兼容 `add_subdirectory` / `addsubdirectory` / `add-subdirectory` /
+/// `fetchcontent` / `fetch_content` / `fetch-content` 等写法，统一输出
+/// `add_subdirectory` / `prebuilt` / `fetchcontent`。
+mod integration_serde {
+    use serde::{de::Error, Deserialize, Deserializer, Serializer};
+
+    use super::CustomIntegration;
+
+    pub fn deserialize<'de, D>(d: D) -> Result<CustomIntegration, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let s = String::deserialize(d)?;
+        match s.to_lowercase().replace(['_', '-'], "").as_str() {
+            "addsubdirectory" => Ok(CustomIntegration::AddSubdirectory),
+            "prebuilt" => Ok(CustomIntegration::Prebuilt),
+            "fetchcontent" => Ok(CustomIntegration::FetchContent),
+            other => Err(D::Error::custom(format!(
+                "未知 integration 值: {other}（可选: add_subdirectory | prebuilt | fetchcontent）"
+            ))),
+        }
+    }
+
+    pub fn serialize<S>(v: &CustomIntegration, s: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let name = match v {
+            CustomIntegration::AddSubdirectory => "add_subdirectory",
+            CustomIntegration::Prebuilt => "prebuilt",
+            CustomIntegration::FetchContent => "fetchcontent",
+        };
+        s.serialize_str(name)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for CustomIntegration {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        integration_serde::deserialize(deserializer)
+    }
+}
+
+impl serde::Serialize for CustomIntegration {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        integration_serde::serialize(self, serializer)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]

@@ -46,7 +46,7 @@ pub struct CustomRule {
     pub description: Option<String>,
     #[serde(default)]
     pub version: Option<String>,
-    #[serde(default, with = "integration_serde")]
+    #[serde(default)]
     pub integration: CustomIntegration,
     #[serde(default)]
     pub target: Option<String>,
@@ -66,41 +66,6 @@ pub struct CustomRule {
     pub url_sha256: Option<String>,
     #[serde(default)]
     pub min_cmake: Option<String>,
-}
-
-/// 规则文件使用 `add_subdirectory` 等写法，config 枚举的 lowercase 序列化与之不同，
-/// 这里做适配，同时兼容 `addsubdirectory`/`add-subdirectory`。
-mod integration_serde {
-    use serde::{de::Error, Deserialize, Deserializer, Serializer};
-
-    use crate::config::CustomIntegration;
-
-    pub fn deserialize<'de, D>(d: D) -> Result<CustomIntegration, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let s = String::deserialize(d)?;
-        match s.to_lowercase().replace(['_', '-'], "").as_str() {
-            "addsubdirectory" => Ok(CustomIntegration::AddSubdirectory),
-            "prebuilt" => Ok(CustomIntegration::Prebuilt),
-            "fetchcontent" => Ok(CustomIntegration::FetchContent),
-            other => Err(D::Error::custom(format!(
-                "未知 integration 值: {other}（可选: add_subdirectory | prebuilt | fetchcontent）"
-            ))),
-        }
-    }
-
-    pub fn serialize<S>(v: &CustomIntegration, s: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let name = match v {
-            CustomIntegration::AddSubdirectory => "add_subdirectory",
-            CustomIntegration::Prebuilt => "prebuilt",
-            CustomIntegration::FetchContent => "fetchcontent",
-        };
-        s.serialize_str(name)
-    }
 }
 
 impl CustomRule {
