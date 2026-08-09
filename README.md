@@ -112,11 +112,22 @@ vcpkg，写法见下节「依赖管理」。
 后按规则集成，vcpkg 包声明在 manifest 里、经 vcpkg 工具链安装后按
 `<port>::<port>` 链接。
 
+### 中心仓库
+
+custom、vcpkg、toolchain 三类资源都放在中心仓库，仓库根目录默认是
+`~/.local/share/cmaketool/local`（即 `dirs::data_dir()/cmaketool/local`），
+可用环境变量 `CMAKETOOL_LOCAL` 覆盖：
+
+```
+<root>/
+├── custom/<pkg>/cmaketool.toml + src/      # 手动库规则 + 源码/产物
+├── vcpkg/<pkg>/cmaketool.toml              # vcpkg 包规则
+└── toolchains/<name>/cmaketool.toml        # 交叉编译工具链模板
+```
+
 ### custom：规则化手动库
 
-custom 依赖来自中心仓库。仓库根目录默认是
-`~/.local/share/cmaketool/local`（即 `dirs::data_dir()/cmaketool/local`），
-可用环境变量 `CMAKETOOL_LOCAL` 覆盖。每个包占一个子目录：
+custom 依赖来自中心仓库的 `<root>/custom/<pkg>/`：
 
 ```
 <root>/custom/<pkg>/
@@ -219,15 +230,22 @@ target_link_libraries(demo PRIVATE fmt)
 
 ### vcpkg：包管理器
 
-`cmaketool init` 选择「vcpkg 包管理器」类别后，按以下顺序定位 vcpkg：
+vcpkg 包同样来自中心仓库的 `<root>/vcpkg/<pkg>/`，每个包一个规则文件：
 
-1. 环境变量 `VCPKG_ROOT`
-2. `~/vcpkg`、`~/.vcpkg`（存在即用）
+```toml
+# <root>/vcpkg/fmt/cmaketool.toml
+name = "fmt"            # 包名（应与目录名一致）
+description = "C++ 格式化库"
+port = "fmt"            # vcpkg 端口名，缺省用 name
+link_name = "fmt"       # 链接 target 名，缺省用 name
+features = ["unicode"]  # 端口 features
+triplet = ""            # 交叉编译时的目标 triplet
+version = "10.2.1"      # 展示用
+```
 
-然后扫描 `<root>/ports/*/` 目录名列出可选端口（无 vcpkg 或 ports 为空时提示
-后跳过）。选中后生成 `vcpkg.json`（manifest 模式）和 `CMakePresets.json`，
-`init` 与 `generate` 都会输出这两个文件；CMakeLists.txt 里只留 vcpkg 依赖的
-说明注释。
+`cmaketool init` 选择「vcpkg 包管理器」类别后列出中心仓库中的 vcpkg 包，
+选中后生成 `vcpkg.json`（manifest 模式）和 `CMakePresets.json`，`init` 与
+`generate` 都会输出这两个文件；CMakeLists.txt 里只留 vcpkg 依赖的说明注释。
 
 生成的 `vcpkg.json`：
 
@@ -236,31 +254,26 @@ target_link_libraries(demo PRIVATE fmt)
   "name": "demo",
   "version": "0.1.0",
   "dependencies": [
-    { "name": "fmt" },
-    { "name": "sdl2", "features": ["x11"] }
+    { "name": "fmt", "features": ["unicode"] },
+    { "name": "sdl2" }
   ]
 }
 ```
 
-`CMakePresets.json` 的 default preset 直接启用 vcpkg 工具链，配置命令简化为：
+`CMakePresets.json` 的 default preset 直接启用 vcpkg 工具链
+（`${env.VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake`），配置命令简化为：
 
 ```bash
 cmake --preset default
 cmake --build build
 ```
 
-```json
-"cacheVariables": {
-  "CMAKE_TOOLCHAIN_FILE": "${env.VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake"
-}
-```
-
 manifest 只负责声明与安装，`fmt::fmt` 这类目标还需要在 CMakeLists.txt 里自行
 调用对应的 `find_package(fmt CONFIG REQUIRED)` 才可用。
 
-若项目同时配了交叉编译工具链（`[toolchain]` 节或 `--toolchain`），预设会追加
-`VCPKG_CHAINLOAD_TOOLCHAIN_FILE` 指向 `cmake/toolchain.cmake`，让 vcpkg 工具链
-加载自定义工具链；vcpkg 包声明了 `triplet` 时还会写入 `VCPKG_TARGET_TRIPLET`：
+若项目同时配了交叉编译工具链，预设会追加 `VCPKG_CHAINLOAD_TOOLCHAIN_FILE`
+指向 `cmake/toolchain.cmake`，让 vcpkg 工具链加载自定义工具链；vcpkg 包声明了
+`triplet` 时还会写入 `VCPKG_TARGET_TRIPLET`：
 
 ```json
 "cacheVariables": {
@@ -281,6 +294,29 @@ features = ["unicode"]  # 端口 features
 triplet = "arm64-linux" # 交叉编译时的目标 triplet
 ```
 
+### toolchain：中心仓库模板
+
+工具链不再逐项填写，而是从中心仓库的 `<root>/toolchains/<name>/cmaketool.toml`
+选择模板。模板字段与 `[toolchain]` 配置节一致：
+
+```toml
+# <root>/toolchains/arm-none-eabi/cmaketool.toml
+name = "arm-none-eabi"
+description = "ARM Cortex-M 交叉编译工具链"
+system_name = "Generic"
+system_processor = "arm"
+# c_compiler = ""      # 缺省推导 <name>-gcc
+# cxx_compiler = ""    # 缺省推导 <name>-g++
+# sysroot = ""
+c_flags = ["-mcpu=cortex-m4", "-mthumb"]
+cxx_flags = []
+linker_flags = ["-specs=nosys.specs"]
+```
+
+`cmaketool init` 勾选 toolchain 模块后从模板列表选择（选项末尾可
+「跳过，不配置工具链」）；中心仓库没有模板时提示后跳过，不阻塞流程。
+`cmaketool validate` 会一并校验 toolchains 模板。
+
 ## 可用模块
 
 | 模块名 | 生成文件 | 说明 |
@@ -288,18 +324,19 @@ triplet = "arm64-linux" # 交叉编译时的目标 triplet
 | `warnings` | `cmake/compiler_flags.cmake` | `cmt_enable_warnings(target)` 编译器警告开关 |
 | `deps` | `cmake/deps.cmake` | 集中管理 find_package 调用 |
 | `utils` | `cmake/utils.cmake` | `cmt_message(msg)` 等工具函数 |
-| `toolchain` | `cmake/toolchain.cmake` | 交叉编译工具链（配置 `[toolchain]` 节，或用 `new --toolchain <前缀>`） |
+| `toolchain` | `cmake/toolchain.cmake` | 交叉编译工具链（从中心仓库模板选择，可跳过；或用 `new --toolchain <前缀>`） |
 
 `[toolchain]` 节存在（或在 `new` 中传 `--toolchain`）即自动生成工具链文件，
 配置时用 `-DCMAKE_TOOLCHAIN_FILE=cmake/toolchain.cmake` 启用，编译器默认推导为
 `<name>-gcc` / `<name>-g++`，处理器架构默认取名称第一段（如 arm-none-eabi → arm）。
+`cmaketool init` 中从中心仓库 `toolchains/` 模板选择。
 
 ## 生成能力
 
 - 项目骨架（可执行 / 静态库 / 动态库 target）
 - find_package 依赖（支持 COMPONENTS、REQUIRED、自定义链接名）
 - custom 手动库（add_subdirectory / prebuilt / fetchcontent 三种集成，自动复制到 third_party/）
-- vcpkg 包管理（vcpkg.json manifest + CMakePresets.json，交叉编译时自动追加 chainload 与 triplet）
-- 自定义 .cmake 模块（含交叉编译工具链）
+- vcpkg 包管理（中心仓库 vcpkg/ 规则目录 → vcpkg.json manifest + CMakePresets.json，交叉编译时自动追加 chainload 与 triplet）
+- 自定义 .cmake 模块（含交叉编译工具链，工具链从中心仓库模板选择）
 - CTest 测试注册（enable_testing / add_test）
 - CPack 打包配置（install 规则 + CPACK 变量）
