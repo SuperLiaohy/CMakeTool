@@ -466,7 +466,11 @@ fn render_vcpkg_json(cfg: &Config) -> Result<String> {
         .filter(|p| p.source == PkgSource::Vcpkg)
         .map(|p| {
             let name = p.port.clone().unwrap_or_else(|| p.name.clone());
-            serde_json::json!({ "name": name })
+            if p.features.is_empty() {
+                serde_json::json!({ "name": name })
+            } else {
+                serde_json::json!({ "name": name, "features": p.features })
+            }
         })
         .collect();
     let doc = serde_json::json!({
@@ -995,9 +999,9 @@ mod tests {
         let cfg = cfg_with(vec![pkg], vec!["fmt"]);
         let manifest = file(&cfg, "vcpkg.json");
         let v: serde_json::Value = serde_json::from_str(&manifest).unwrap();
-        // features 不再输出，每项只有 name（name 仍用 port）
         assert_eq!(v["dependencies"][0]["name"], "fmt-real");
-        assert!(v["dependencies"][0].get("features").is_none());
+        assert_eq!(v["dependencies"][0]["features"][0], "unicode");
+        assert_eq!(v["dependencies"][0]["features"][1], "clock");
         assert!(v.get("name").is_none());
     }
 
