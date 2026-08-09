@@ -30,7 +30,7 @@ enum Command {
         #[arg(long)]
         name: Option<String>,
     },
-    /// 给已有项目添加/移除依赖（复用 init 的依赖选择流程）
+    /// 给已有项目增量添加依赖（追加到 cmake/deps.cmake）
     Deps {
         /// 项目目录
         #[arg(short, long, default_value = ".")]
