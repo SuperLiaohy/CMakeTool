@@ -34,6 +34,11 @@ pub fn vcpkg_dir() -> PathBuf {
     repo_root().join("vcpkg")
 }
 
+/// 工具链模板目录：<root>/toolchains
+pub fn toolchains_dir() -> PathBuf {
+    repo_root().join("toolchains")
+}
+
 /// 单条 custom 规则（对应 <root>/custom/<pkg>/cmaketool.toml）。
 ///
 /// 相比 `config::CustomDep` 多了 name/description/min_cmake，version 放在本结构里。
@@ -141,6 +146,41 @@ impl VcpkgRule {
     }
 }
 
+/// 单条工具链模板规则（对应 <root>/toolchains/<name>/cmaketool.toml）。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ToolchainRule {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub system_name: Option<String>,
+    #[serde(default)]
+    pub system_processor: Option<String>,
+    #[serde(default)]
+    pub c_compiler: Option<String>,
+    #[serde(default)]
+    pub cxx_compiler: Option<String>,
+    #[serde(default)]
+    pub sysroot: Option<String>,
+    #[serde(default)]
+    pub c_flags: Vec<String>,
+    #[serde(default)]
+    pub cxx_flags: Vec<String>,
+    #[serde(default)]
+    pub linker_flags: Vec<String>,
+}
+
+impl ToolchainRule {
+    /// 读取 `<dir>/cmaketool.toml` 并解析为规则。
+    pub fn load(dir: &Path) -> Result<ToolchainRule> {
+        let path = dir.join("cmaketool.toml");
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("读取规则文件失败: {}", path.display()))?;
+        toml::from_str(&text)
+            .with_context(|| format!("解析规则文件失败: {}", path.display()))
+    }
+}
+
 /// 把规则包的 `<src_dir>/src/` 递归复制到 `<dest_dir>/third_party/<rule.name>/`，
 /// 并把 cmaketool.toml 一并复制（溯源）。
 /// 目标已存在时跳过，不覆盖（幂等）。
@@ -201,6 +241,10 @@ fn vcpkg_package_dirs() -> Result<Vec<PathBuf>> {
     rule_dirs(&vcpkg_dir())
 }
 
+fn toolchain_dirs() -> Result<Vec<PathBuf>> {
+    rule_dirs(&toolchains_dir())
+}
+
 /// 扫描中心仓库所有 custom 包规则。
 /// - custom 目录不存在 → 空 vec
 /// - 目录存在但没有 cmaketool.toml → 跳过（validate 中会提示，list-custom 静默跳过）
@@ -227,6 +271,21 @@ pub fn discover_vcpkg() -> Result<Vec<(PathBuf, VcpkgRule)>> {
             continue;
         }
         match VcpkgRule::load(&dir) {
+            Ok(rule) => out.push((dir, rule)),
+            Err(_) => continue, // 静默跳过，validate 会报告解析失败
+        }
+    }
+    Ok(out)
+}
+
+/// 扫描中心仓库所有工具链模板（跳过缺失 cmaketool.toml 或解析失败的目录）。
+pub fn discover_toolchains() -> Result<Vec<(PathBuf, ToolchainRule)>> {
+    let mut out = Vec::new();
+    for dir in toolchain_dirs()? {
+        if !dir.join("cmaketool.toml").is_file() {
+            continue;
+        }
+        match ToolchainRule::load(&dir) {
             Ok(rule) => out.push((dir, rule)),
             Err(_) => continue, // 静默跳过，validate 会报告解析失败
         }
@@ -289,6 +348,31 @@ pub fn validate_rules() -> Result<()> {
         }
     }
 
+    println!("== toolchains 校验 ==");
+    let tc_dirs = toolchain_dirs()?;
+    if tc_dirs.is_empty() {
+        println!("  无工具链模板（仓库目录: {}）", toolchains_dir().display());
+    } else {
+        for dir in tc_dirs {
+            match load_checked(&dir, ToolchainRule::load) {
+                LoadOutcome::Missing => {
+                    println!("⚠ {}: 缺少 cmaketool.toml，已跳过", dir_name(&dir));
+                }
+                LoadOutcome::ParseErr(e) => {
+                    println!("✗ {}: 规则解析失败 — {e:#}", dir_name(&dir));
+                    any_failed = true;
+                }
+                LoadOutcome::Loaded(rule) => match check_toolchain_rule(&rule, &dir) {
+                    Ok(()) => println!("✓ {}", rule.name),
+                    Err(reason) => {
+                        println!("✗ {}: {reason}", rule.name);
+                        any_failed = true;
+                    }
+                },
+            }
+        }
+    }
+
     if any_failed {
         bail!("存在校验失败的规则");
     }
@@ -319,6 +403,17 @@ fn dir_name(dir: &Path) -> String {
 
 /// 单条 vcpkg 规则校验：name 非空（否则失败），name 与目录名不一致时告警。
 fn check_vcpkg_rule(rule: &VcpkgRule, dir: &Path) -> Result<(), String> {
+    if rule.name.trim().is_empty() {
+        return Err("name 不能为空".to_string());
+    }
+    if rule.name != dir_name(dir) {
+        println!("⚠ {}: 规则 name 与目录名不一致（{}）", rule.name, dir_name(dir));
+    }
+    Ok(())
+}
+
+/// 单条工具链模板校验：name 非空（否则失败），name 与目录名不一致时告警。
+fn check_toolchain_rule(rule: &ToolchainRule, dir: &Path) -> Result<(), String> {
     if rule.name.trim().is_empty() {
         return Err("name 不能为空".to_string());
     }
@@ -405,8 +500,11 @@ fn integration_str(i: CustomIntegration) -> &'static str {
 mod tests {
     use super::*;
 
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn discover_vcpkg_scans_repo() {
+        let _guard = ENV_LOCK.lock().unwrap();
         let base = std::env::temp_dir().join("cmt-vcpkg-test-repo");
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("vcpkg/fmt")).unwrap();
@@ -418,7 +516,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(base.join("vcpkg/boost/cmaketool.toml"), "name = \"boost\"\n").unwrap();
-        // SAFETY: 测试中唯一修改 CMAKETOOL_LOCAL 的线程，无其他测试读取该变量。
+        // SAFETY: ENV_LOCK 已串行化，无其他测试同时修改该变量。
         unsafe { std::env::set_var("CMAKETOOL_LOCAL", &base) };
 
         let rules = discover_vcpkg().unwrap();
@@ -446,6 +544,42 @@ mod tests {
         )
         .unwrap();
         assert!(VcpkgRule::load(&base).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn discover_toolchains_scans_repo() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let base = std::env::temp_dir().join("cmt-toolchain-test-repo");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("toolchains/arm-none-eabi")).unwrap();
+        std::fs::create_dir_all(base.join("toolchains/stm32")).unwrap();
+        std::fs::create_dir_all(base.join("toolchains/stray")).unwrap();
+        std::fs::write(
+            base.join("toolchains/arm-none-eabi/cmaketool.toml"),
+            "name = \"arm-none-eabi\"\nsystem_processor = \"arm\"\nc_flags = [\"-mcpu=cortex-m4\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("toolchains/stm32/cmaketool.toml"),
+            "name = \"stm32\"\nc_compiler = \"\"\n",
+        )
+        .unwrap();
+        // SAFETY: ENV_LOCK 已串行化，无其他测试同时修改该变量。
+        unsafe { std::env::set_var("CMAKETOOL_LOCAL", &base) };
+
+        let rules = discover_toolchains().unwrap();
+        let names: Vec<String> = rules.iter().map(|(_, r)| r.name.clone()).collect();
+        assert_eq!(names, vec!["arm-none-eabi", "stm32"]);
+
+        let (_, arm) = &rules[0];
+        assert_eq!(arm.system_processor.as_deref(), Some("arm"));
+        assert_eq!(arm.c_flags, vec!["-mcpu=cortex-m4"]);
+        let (_, stm) = &rules[1];
+        assert_eq!(stm.c_compiler.as_deref(), Some(""));
+
+        // SAFETY: 与 set_var 对称，测试结束清理。
+        unsafe { std::env::remove_var("CMAKETOOL_LOCAL") };
         let _ = std::fs::remove_dir_all(&base);
     }
 }

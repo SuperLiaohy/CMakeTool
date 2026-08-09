@@ -250,50 +250,43 @@ pub fn run(name_hint: Option<&str>, output: &Path, reset: bool) -> Result<()> {
         .items(&mod_choices)
         .defaults(&mod_defaults)
         .interact()?;
-    let modules: Vec<String> = mod_idx
+    let mut modules: Vec<String> = mod_idx
         .iter()
         .map(|&i| mod_choices[i].to_string())
         .collect();
 
     let toolchain = if modules.iter().any(|m| m == "toolchain") {
-        let old = ex.and_then(|c| c.toolchain.clone()).unwrap_or_default();
-        let tc_name: String = Input::new()
-            .with_prompt("工具链名称（如 arm-none-eabi）")
-            .default(old.name)
-            .interact_text()?;
-        let sys_choices = ["Generic", "Linux", "Windows", "Android", "Darwin"];
-        let sys_default = sys_choices
-            .iter()
-            .position(|&s| s == old.system_name)
-            .unwrap_or(0);
-        let sys_idx = Select::new()
-            .with_prompt("目标系统")
-            .default(sys_default)
-            .items(&sys_choices)
-            .interact()?;
-        let system_name = sys_choices[sys_idx].to_string();
-        let proc_default = old
-            .system_processor
-            .clone()
-            .unwrap_or_else(|| tc_name.split('-').next().unwrap_or("generic").to_string());
-        let system_processor: String = Input::new()
-            .with_prompt("处理器架构")
-            .default(proc_default)
-            .interact_text()?;
-        Some(Toolchain {
-            name: tc_name,
-            system_name,
-            system_processor: Some(system_processor),
-            c_compiler: old.c_compiler,
-            cxx_compiler: old.cxx_compiler,
-            sysroot: old.sysroot,
-            c_flags: old.c_flags,
-            cxx_flags: old.cxx_flags,
-            linker_flags: old.linker_flags,
-        })
+        let rules = crate::repo::discover_toolchains()?;
+        if rules.is_empty() {
+            println!("中心仓库中没有工具链模板，可用环境变量 CMAKETOOL_LOCAL 指定仓库位置");
+            None
+        } else {
+            let mut items: Vec<String> = rules
+                .iter()
+                .map(|(_, r)| match r.description.as_deref() {
+                    Some(d) if !d.is_empty() => format!("{} ({d})", r.name),
+                    _ => r.name.clone(),
+                })
+                .collect();
+            let skip_idx = items.len();
+            items.push("跳过，不配置工具链".to_string());
+            let default = ex
+                .and_then(|c| c.toolchain.as_ref())
+                .and_then(|t| rules.iter().position(|(_, r)| r.name == t.name))
+                .unwrap_or(skip_idx);
+            let sel = Select::new()
+                .with_prompt("选择工具链模板")
+                .default(default)
+                .items(&items)
+                .interact()?;
+            (sel < skip_idx).then(|| toolchain_from_rule(&rules[sel].1))
+        }
     } else {
         None
     };
+    if toolchain.is_none() {
+        modules.retain(|m| m != "toolchain");
+    }
 
     let target = Target {
         name: tname,
@@ -417,5 +410,40 @@ fn package_from_rule(rule: &crate::repo::CustomRule) -> Package {
         port: None,
         features: vec![],
         triplet: None,
+    }
+}
+
+fn toolchain_from_rule(rule: &crate::repo::ToolchainRule) -> Toolchain {
+    let name = rule.name.clone();
+    let system_name = rule
+        .system_name
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Generic".to_string());
+    let system_processor = rule
+        .system_processor
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| name.split('-').next().unwrap_or("generic").to_string());
+    let c_compiler = rule
+        .c_compiler
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{name}-gcc"));
+    let cxx_compiler = rule
+        .cxx_compiler
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{name}-g++"));
+    Toolchain {
+        name: name.clone(),
+        system_name,
+        system_processor: Some(system_processor),
+        c_compiler: Some(c_compiler),
+        cxx_compiler: Some(cxx_compiler),
+        sysroot: rule.sysroot.clone().filter(|s| !s.is_empty()),
+        c_flags: rule.c_flags.clone(),
+        cxx_flags: rule.cxx_flags.clone(),
+        linker_flags: rule.linker_flags.clone(),
     }
 }
