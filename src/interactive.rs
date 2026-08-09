@@ -3,7 +3,7 @@ use dialoguer::{Confirm, Input, MultiSelect, Select};
 use std::path::Path;
 
 use crate::config::{
-    Config, Package, PkgSource, Project, Target, TargetKind, TestSpec, Toolchain,
+    Config, CustomDep, Package, PkgSource, Project, Target, TargetKind, TestSpec, Toolchain,
 };
 
 pub fn run(name_hint: Option<&str>, output: &Path, reset: bool) -> Result<()> {
@@ -107,23 +107,79 @@ pub fn run(name_hint: Option<&str>, output: &Path, reset: bool) -> Result<()> {
         .filter(|s| !s.is_empty())
         .collect();
 
-    let pkg_choices = ["OpenMP", "Threads", "ZLIB", "Boost"];
-    let existing_pkgs: Vec<&str> = ex
-        .map(|c| c.packages.iter().map(|p| p.name.as_str()).collect())
-        .unwrap_or_default();
-    let pkg_defaults: Vec<bool> = pkg_choices
-        .iter()
-        .map(|p| existing_pkgs.contains(p))
-        .collect();
-    let pkg_idx = MultiSelect::new()
-        .with_prompt("find_package 依赖（可回车跳过）")
-        .items(&pkg_choices)
-        .defaults(&pkg_defaults)
-        .interact()?;
-    let packages: Vec<Package> = pkg_idx
-        .iter()
-        .map(|&i| existing_package(ex, pkg_choices[i]))
-        .collect();
+    let mut packages: Vec<Package> = ex.map(|c| c.packages.clone()).unwrap_or_default();
+    let cat_labels = ["custom 手动库", "system find_package", "完成"];
+    let cat_default = if packages.iter().any(|p| p.source == PkgSource::Custom) {
+        0
+    } else if packages.iter().any(|p| p.source == PkgSource::System) {
+        1
+    } else {
+        0
+    };
+    loop {
+        let cat = Select::new()
+            .with_prompt("依赖类别（可多次进入补充，选择完成后回车）")
+            .default(cat_default)
+            .items(&cat_labels)
+            .interact()?;
+        match cat {
+            0 => {
+                let rules = crate::repo::discover()?;
+                if rules.is_empty() {
+                    println!(
+                        "中心仓库中没有 custom 包，可用环境变量 CMAKETOOL_LOCAL 指定仓库位置"
+                    );
+                    continue;
+                }
+                let items: Vec<String> = rules
+                    .iter()
+                    .map(|(_, r)| match r.description.as_deref() {
+                        Some(d) if !d.is_empty() => format!("{} ({d})", r.name),
+                        _ => r.name.clone(),
+                    })
+                    .collect();
+                let defaults: Vec<bool> = rules
+                    .iter()
+                    .map(|(_, r)| packages.iter().any(|p| p.name == r.name))
+                    .collect();
+                let sel_idx = MultiSelect::new()
+                    .with_prompt("选择 custom 包（空格多选，回车确认）")
+                    .items(&items)
+                    .defaults(&defaults)
+                    .interact()?;
+                let sel_names: Vec<String> =
+                    sel_idx.iter().map(|&i| rules[i].1.name.clone()).collect();
+                packages.retain(|p| p.source != PkgSource::Custom || sel_names.contains(&p.name));
+                for &i in &sel_idx {
+                    let (dir, rule) = &rules[i];
+                    if !packages.iter().any(|p| p.name == rule.name) {
+                        crate::repo::copy_into_project(rule, dir, output)?;
+                        packages.push(package_from_rule(rule));
+                    }
+                }
+            }
+            1 => {
+                let pkg_choices = ["OpenMP", "Threads", "ZLIB", "Boost"];
+                let defaults: Vec<bool> = pkg_choices
+                    .iter()
+                    .map(|c| packages.iter().any(|p| p.name == *c))
+                    .collect();
+                let pkg_idx = MultiSelect::new()
+                    .with_prompt("find_package 依赖（可回车跳过）")
+                    .items(&pkg_choices)
+                    .defaults(&defaults)
+                    .interact()?;
+                let sel: Vec<&str> = pkg_idx.iter().map(|&i| pkg_choices[i]).collect();
+                packages.retain(|p| p.source != PkgSource::System || sel.contains(&p.name.as_str()));
+                for name in sel {
+                    if !packages.iter().any(|p| p.name == name) {
+                        packages.push(existing_package(ex, name));
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
 
     let tests = Confirm::new()
         .with_prompt("启用 CTest 测试")
@@ -204,7 +260,11 @@ pub fn run(name_hint: Option<&str>, output: &Path, reset: bool) -> Result<()> {
         includes: vec![],
         defines: vec![],
         link_libs: vec![],
-        link_packages: vec![],
+        link_packages: packages
+            .iter()
+            .filter(|p| p.source == PkgSource::Custom)
+            .map(|p| p.name.clone())
+            .collect(),
     };
 
     let mut cfg = Config {
@@ -276,4 +336,29 @@ fn existing_package(ex: Option<&Config>, name: &str) -> Package {
             features: vec![],
             triplet: None,
         })
+}
+
+fn package_from_rule(rule: &crate::repo::CustomRule) -> Package {
+    Package {
+        name: rule.name.clone(),
+        components: vec![],
+        link_name: None,
+        required: true,
+        source: PkgSource::Custom,
+        custom: Some(CustomDep {
+            integration: rule.integration,
+            target: rule.target.clone(),
+            subdir: rule.subdir.clone(),
+            include_dir: rule.include_dir.clone(),
+            lib_dir: rule.lib_dir.clone(),
+            libs: rule.libs.clone(),
+            defines: rule.defines.clone(),
+            url: rule.url.clone(),
+            url_sha256: rule.url_sha256.clone(),
+            version: rule.version.clone(),
+        }),
+        port: None,
+        features: vec![],
+        triplet: None,
+    }
 }

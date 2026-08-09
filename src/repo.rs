@@ -107,6 +107,42 @@ impl CustomRule {
     }
 }
 
+/// 把规则包的 `<src_dir>/src/` 递归复制到 `<dest_dir>/third_party/<rule.name>/`，
+/// 并把 cmaketool.toml 一并复制（溯源）。
+/// 目标已存在时跳过，不覆盖（幂等）。
+pub fn copy_into_project(rule: &CustomRule, src_dir: &Path, dest_dir: &Path) -> Result<()> {
+    let dest_pkg = dest_dir.join("third_party").join(&rule.name);
+    if dest_pkg.exists() {
+        return Ok(());
+    }
+    let src = src_dir.join("src");
+    if !src.is_dir() {
+        bail!("custom 包 {} 缺少 src/ 目录: {}", rule.name, src.display());
+    }
+    copy_dir_recursive(&src, &dest_pkg)?;
+    let rule_file = src_dir.join("cmaketool.toml");
+    if rule_file.is_file() {
+        std::fs::copy(&rule_file, dest_pkg.join("cmaketool.toml"))?;
+    }
+    Ok(())
+}
+
+fn copy_dir_recursive(from: &Path, to: &Path) -> Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let meta = entry.metadata()?;
+        let src = entry.path();
+        let dst = to.join(entry.file_name());
+        if meta.is_dir() {
+            copy_dir_recursive(&src, &dst)?;
+        } else if meta.is_file() {
+            std::fs::copy(&src, &dst)?;
+        }
+    }
+    Ok(())
+}
+
 /// 列出 custom 目录下所有包目录（排序，忽略隐藏/非目录项）。
 /// custom 目录不存在时返回空。
 fn package_dirs() -> Result<Vec<PathBuf>> {

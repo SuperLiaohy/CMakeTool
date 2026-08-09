@@ -1,7 +1,9 @@
 use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
 
-use crate::config::{Config, Package, PkgSource, Target, TargetKind, Toolchain};
+use crate::config::{
+    Config, CustomDep, CustomIntegration, Package, PkgSource, Target, TargetKind, Toolchain,
+};
 
 pub(crate) fn is_system(pk: &Package) -> bool {
     pk.source == PkgSource::System
@@ -121,6 +123,19 @@ fn render_cmakelists(cfg: &Config, use_deps_module: bool) -> String {
         }
     }
 
+    let custom_pkgs: Vec<&Package> = cfg
+        .packages
+        .iter()
+        .filter(|p| p.source == PkgSource::Custom)
+        .collect();
+    if !custom_pkgs.is_empty() {
+        s.push_str("# ---------- 第三方依赖 ----------\n");
+        for pk in &custom_pkgs {
+            s.push_str(&custom_dep_block(pk, cfg));
+        }
+        s.push('\n');
+    }
+
     let includable: Vec<&str> = p
         .modules
         .iter()
@@ -227,11 +242,18 @@ fn render_target(t: &Target, cfg: &Config) -> String {
     }
     let mut links: Vec<String> = Vec::new();
     links.extend(t.link_libs.iter().cloned());
-    links.extend(
-        t.link_packages
-            .iter()
-            .map(|p| format!("{}::{}", p, link_name(cfg, p))),
-    );
+    let mut custom_targets = custom_link_targets(cfg, t).into_iter();
+    for p in &t.link_packages {
+        if is_custom(cfg, p) {
+            if let Some(CustomIntegration::Prebuilt) = custom_dep(cfg, p).map(|d| d.integration) {
+                s.push_str(&prebuilt_lines(t, p, cfg));
+            } else if let Some(tgt) = custom_targets.next() {
+                links.push(tgt);
+            }
+        } else {
+            links.push(format!("{}::{}", p, link_name(cfg, p)));
+        }
+    }
     if !links.is_empty() {
         s.push_str(&format!(
             "target_link_libraries({} PRIVATE {})\n",
@@ -252,6 +274,101 @@ fn link_name(cfg: &Config, name: &str) -> String {
         .find(|p| p.name == name)
         .and_then(|p| p.link_name.clone())
         .unwrap_or_else(|| name.to_string())
+}
+
+fn is_custom(cfg: &Config, name: &str) -> bool {
+    cfg.packages
+        .iter()
+        .find(|p| p.name == name)
+        .map(|p| p.source == PkgSource::Custom)
+        .unwrap_or(false)
+}
+
+/// 按包名查找 Package.custom 配置。
+fn custom_dep<'a>(cfg: &'a Config, name: &str) -> Option<&'a CustomDep> {
+    cfg.packages
+        .iter()
+        .find(|p| p.name == name && p.source == PkgSource::Custom)
+        .and_then(|p| p.custom.as_ref())
+}
+
+/// custom 包（AddSubdirectory/FetchContent）在 target_link_libraries 中链接的 CMake target。
+/// Prebuilt 不在此列（其 include/lib/define 单独输出）。
+fn custom_link_targets(cfg: &Config, t: &Target) -> Vec<String> {
+    t.link_packages
+        .iter()
+        .filter(|p| is_custom(cfg, p))
+        .filter_map(|p| {
+            let dep = custom_dep(cfg, p)?;
+            if dep.integration == CustomIntegration::Prebuilt {
+                return None;
+            }
+            Some(dep.target.clone().unwrap_or_else(|| p.clone()))
+        })
+        .collect()
+}
+
+/// 主 CMakeLists 中 custom 包的集成文本。
+fn custom_dep_block(pk: &Package, cfg: &Config) -> String {
+    let Some(dep) = custom_dep(cfg, &pk.name) else {
+        return String::new();
+    };
+    match dep.integration {
+        CustomIntegration::AddSubdirectory => {
+            let subdir = dep.subdir.as_deref().unwrap_or(".");
+            format!("add_subdirectory(third_party/{}/{subdir})\n", pk.name)
+        }
+        CustomIntegration::FetchContent => {
+            let mut s = String::new();
+            let Some(url) = dep.url.as_deref().filter(|u| !u.is_empty()) else {
+                return format!("# fetchcontent 包 {} 未声明 url，跳过\n", pk.name);
+            };
+            s.push_str("include(FetchContent)\n");
+            if dep.version.is_none() {
+                s.push_str(&format!(
+                    "# 提示: {} 未声明 version，GIT_TAG 使用 main\n",
+                    pk.name
+                ));
+            }
+            let tag = dep.version.as_deref().unwrap_or("main");
+            s.push_str(&format!(
+                "FetchContent_Declare({} GIT_REPOSITORY {url} GIT_TAG \"{tag}\")\n",
+                pk.name
+            ));
+            s.push_str(&format!("FetchContent_MakeAvailable({})\n", pk.name));
+            s
+        }
+        CustomIntegration::Prebuilt => String::new(),
+    }
+}
+
+/// prebuilt 集成在 target 上输出的 include/lib/define 行。
+fn prebuilt_lines(t: &Target, pkg_name: &str, cfg: &Config) -> String {
+    let Some(dep) = custom_dep(cfg, pkg_name) else {
+        return String::new();
+    };
+    let mut s = String::new();
+    if let Some(inc) = dep.include_dir.as_deref() {
+        s.push_str(&format!(
+            "target_include_directories({} PRIVATE third_party/{pkg_name}/{inc})\n",
+            t.name
+        ));
+    }
+    if !dep.libs.is_empty() {
+        s.push_str(&format!(
+            "target_link_libraries({} PRIVATE {})\n",
+            t.name,
+            dep.libs.join(" ")
+        ));
+    }
+    if !dep.defines.is_empty() {
+        s.push_str(&format!(
+            "target_compile_definitions({} PRIVATE {})\n",
+            t.name,
+            dep.defines.join(" ")
+        ));
+    }
+    s
 }
 
 pub(crate) fn find_package_line(pk: &Package) -> String {
@@ -392,4 +509,216 @@ pub fn write_files(files: &GeneratedFiles, output: &Path) -> Result<()> {
         std::fs::write(&path, content)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{CustomDep, Project};
+
+    fn cfg_with(packages: Vec<Package>, link_packages: Vec<&str>) -> Config {
+        Config {
+            project: Project {
+                name: "demo".to_string(),
+                version: "0.1.0".to_string(),
+                cmake_minimum_required: "3.20".to_string(),
+                languages: vec!["CXX".to_string()],
+                description: None,
+                std: None,
+                modules: vec![],
+                packaging: false,
+            },
+            targets: vec![Target {
+                name: "demo".to_string(),
+                kind: TargetKind::Executable,
+                sources: vec!["src/main.cpp".to_string()],
+                headers: vec![],
+                includes: vec![],
+                defines: vec![],
+                link_libs: vec![],
+                link_packages: link_packages.into_iter().map(String::from).collect(),
+            }],
+            packages,
+            tests: vec![],
+            toolchain: None,
+        }
+    }
+
+    fn custom_pkg(name: &str, dep: CustomDep) -> Package {
+        Package {
+            name: name.to_string(),
+            components: vec![],
+            link_name: None,
+            required: true,
+            source: PkgSource::Custom,
+            custom: Some(dep),
+            port: None,
+            features: vec![],
+            triplet: None,
+        }
+    }
+
+    fn cmake(cfg: &Config) -> String {
+        generate(cfg, &PathBuf::from("/tmp/cmt-test-out"))
+            .unwrap()
+            .into_iter()
+            .find(|(p, _)| p.as_path() == Path::new("CMakeLists.txt"))
+            .map(|(_, c)| c)
+            .unwrap()
+    }
+
+    #[test]
+    fn add_subdirectory_default_subdir() {
+        let cfg = cfg_with(
+            vec![custom_pkg(
+                "zlib",
+                CustomDep {
+                    integration: CustomIntegration::AddSubdirectory,
+                    target: Some("zlibstatic".to_string()),
+                    subdir: None,
+                    ..Default::default()
+                },
+            )],
+            vec!["zlib"],
+        );
+        let text = cmake(&cfg);
+        assert!(text.contains("add_subdirectory(third_party/zlib/.)"));
+        assert!(text.contains("target_link_libraries(demo PRIVATE zlibstatic)"));
+        assert!(!text.contains("find_package(zlib"));
+    }
+
+    #[test]
+    fn add_subdirectory_custom_subdir() {
+        let cfg = cfg_with(
+            vec![custom_pkg(
+                "zlib",
+                CustomDep {
+                    integration: CustomIntegration::AddSubdirectory,
+                    target: None,
+                    subdir: Some("sub".to_string()),
+                    ..Default::default()
+                },
+            )],
+            vec!["zlib"],
+        );
+        let text = cmake(&cfg);
+        assert!(text.contains("add_subdirectory(third_party/zlib/sub)"));
+        assert!(text.contains("target_link_libraries(demo PRIVATE zlib)"));
+    }
+
+    #[test]
+    fn fetchcontent_with_and_without_version() {
+        let cfg = cfg_with(
+            vec![custom_pkg(
+                "fmt",
+                CustomDep {
+                    integration: CustomIntegration::FetchContent,
+                    url: Some("https://github.com/fmtlib/fmt".to_string()),
+                    version: Some("10.2.1".to_string()),
+                    target: Some("fmt".to_string()),
+                    ..Default::default()
+                },
+            )],
+            vec!["fmt"],
+        );
+        let text = cmake(&cfg);
+        assert!(text.contains("include(FetchContent)"));
+        assert!(text.contains(
+            "FetchContent_Declare(fmt GIT_REPOSITORY https://github.com/fmtlib/fmt GIT_TAG \"10.2.1\")"
+        ));
+        assert!(text.contains("FetchContent_MakeAvailable(fmt)"));
+        assert!(text.contains("target_link_libraries(demo PRIVATE fmt)"));
+
+        let cfg2 = cfg_with(
+            vec![custom_pkg(
+                "fmt",
+                CustomDep {
+                    integration: CustomIntegration::FetchContent,
+                    url: Some("https://github.com/fmtlib/fmt".to_string()),
+                    target: None,
+                    ..Default::default()
+                },
+            )],
+            vec!["fmt"],
+        );
+        let text2 = cmake(&cfg2);
+        assert!(text2.contains("GIT_TAG \"main\""));
+        assert!(text2.contains("未声明 version"));
+        assert!(text2.contains("target_link_libraries(demo PRIVATE fmt)"));
+    }
+
+    #[test]
+    fn fetchcontent_missing_url() {
+        let cfg = cfg_with(
+            vec![custom_pkg(
+                "fmt",
+                CustomDep {
+                    integration: CustomIntegration::FetchContent,
+                    target: None,
+                    ..Default::default()
+                },
+            )],
+            vec!["fmt"],
+        );
+        let text = cmake(&cfg);
+        assert!(text.contains("未声明 url，跳过"));
+        assert!(!text.contains("FetchContent_Declare"));
+    }
+
+    #[test]
+    fn prebuilt_no_cmakelists_block() {
+        let cfg = cfg_with(
+            vec![custom_pkg(
+                "sdl",
+                CustomDep {
+                    integration: CustomIntegration::Prebuilt,
+                    include_dir: Some("include".to_string()),
+                    libs: vec!["SDL2".to_string(), "SDL2main".to_string()],
+                    defines: vec!["SDL_MAIN_HANDLED".to_string()],
+                    ..Default::default()
+                },
+            )],
+            vec!["sdl"],
+        );
+        let text = cmake(&cfg);
+        assert!(!text.contains("add_subdirectory(third_party/sdl"));
+        assert!(!text.contains("FetchContent"));
+        assert!(text.contains(
+            "target_include_directories(demo PRIVATE third_party/sdl/include)"
+        ));
+        assert!(text.contains("target_link_libraries(demo PRIVATE SDL2 SDL2main)"));
+        assert!(text.contains("target_compile_definitions(demo PRIVATE SDL_MAIN_HANDLED)"));
+    }
+
+    #[test]
+    fn mixed_system_and_custom() {
+        let cfg = cfg_with(
+            vec![
+                custom_pkg(
+                    "zlib",
+                    CustomDep {
+                        integration: CustomIntegration::AddSubdirectory,
+                        target: Some("zlibstatic".to_string()),
+                        ..Default::default()
+                    },
+                ),
+                Package {
+                    name: "Threads".to_string(),
+                    components: vec![],
+                    link_name: None,
+                    required: true,
+                    source: PkgSource::System,
+                    custom: None,
+                    port: None,
+                    features: vec![],
+                    triplet: None,
+                },
+            ],
+            vec!["zlib", "Threads"],
+        );
+        let text = cmake(&cfg);
+        assert!(text.contains("find_package(Threads REQUIRED)"));
+        assert!(text.contains("add_subdirectory(third_party/zlib/.)"));
+        assert!(text.contains("target_link_libraries(demo PRIVATE zlibstatic Threads::Threads)"));
+    }
 }
