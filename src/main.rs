@@ -6,7 +6,7 @@ mod repo;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::config::{
     Config, Package, PkgSource, Project, Target, TargetKind, TestSpec, Toolchain,
@@ -21,7 +21,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// 交互式引导生成项目（再次运行会读取 project.toml 作为默认值）
+    /// 交互式创建项目（再次运行会全量覆盖已生成文件）
     Init {
         /// 输出目录
         #[arg(short, long, default_value = ".")]
@@ -29,23 +29,12 @@ enum Command {
         /// 预填项目名（跳过提问）
         #[arg(long)]
         name: Option<String>,
-        /// 忽略 project.toml 中已保存的配置
-        #[arg(long)]
-        reset: bool,
     },
     /// 给已有项目添加/移除依赖（复用 init 的依赖选择流程）
     Deps {
         /// 项目目录
         #[arg(short, long, default_value = ".")]
         output: PathBuf,
-    },
-    /// 从 TOML 配置文件生成
-    Generate {
-        /// 配置文件路径
-        config: PathBuf,
-        /// 输出目录（默认配置文件所在目录）
-        #[arg(short, long)]
-        output: Option<PathBuf>,
     },
     /// 手动参数直接生成
     New {
@@ -115,22 +104,8 @@ struct NewArgs {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
-        Command::Init {
-            output,
-            name,
-            reset,
-        } => interactive::run(name.as_deref(), &output, reset),
+        Command::Init { output, name } => interactive::run(name.as_deref(), &output),
         Command::Deps { output } => interactive::run_deps(&output),
-        Command::Generate { config, output } => {
-            let cfg = Config::load(&config)?;
-            let out = output.unwrap_or_else(|| {
-                config
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .to_path_buf()
-            });
-            generate::run(&cfg, &out)
-        }
         Command::New {
             name,
             kind,

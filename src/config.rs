@@ -1,6 +1,5 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Config {
@@ -256,15 +255,6 @@ fn d_tc_system() -> String {
 }
 
 impl Config {
-    pub fn load(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("读取配置文件失败: {}", path.display()))?;
-        let mut cfg: Config = toml::from_str(&text)
-            .with_context(|| format!("解析配置文件失败: {}", path.display()))?;
-        cfg.normalize();
-        Ok(cfg)
-    }
-
     pub fn normalize(&mut self) {
         for t in &mut self.targets {
             if t.sources.is_empty() {

@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use dialoguer::{Confirm, Input, MultiSelect, Select};
 use std::path::Path;
 
@@ -6,37 +6,22 @@ use crate::config::{
     Config, CustomDep, Package, PkgSource, Project, Target, TargetKind, TestSpec, Toolchain,
 };
 
-pub fn run(name_hint: Option<&str>, output: &Path, reset: bool) -> Result<()> {
-    let existing = if reset { None } else { load_existing(output)? };
-    let ex = existing.as_ref();
-
+pub fn run(name_hint: Option<&str>, output: &Path) -> Result<()> {
     let name: String = match name_hint {
         Some(n) => n.to_string(),
         None => Input::new()
             .with_prompt("项目名")
-            .default(
-                ex.map(|c| c.project.name.clone())
-                    .unwrap_or_else(|| "cmake_project".to_string()),
-            )
+            .default("cmake_project".to_string())
             .interact_text()?,
     };
 
     let version: String = Input::new()
         .with_prompt("版本号")
-        .default(
-            ex.map(|c| c.project.version.clone())
-                .unwrap_or_else(|| "0.1.0".to_string()),
-        )
+        .default("0.1.0".to_string())
         .interact_text()?;
 
     let lang_choices = ["C", "CXX"];
-    let existing_langs: Vec<&str> = ex
-        .map(|c| c.project.languages.iter().map(|s| s.as_str()).collect())
-        .unwrap_or_default();
-    let lang_defaults: Vec<bool> = lang_choices
-        .iter()
-        .map(|l| existing_langs.contains(l))
-        .collect();
+    let lang_defaults: Vec<bool> = lang_choices.iter().map(|_| false).collect();
     let lang_idx = MultiSelect::new()
         .with_prompt("语言（空格多选，回车确认）")
         .items(&lang_choices)
@@ -51,28 +36,17 @@ pub fn run(name_hint: Option<&str>, output: &Path, reset: bool) -> Result<()> {
     }
 
     let std_choices = ["无", "c++11", "c++14", "c++17", "c++20", "c++23"];
-    let existing_std = ex.and_then(|c| c.project.std.clone());
-    let std_default = existing_std
-        .as_deref()
-        .and_then(|s| std_choices.iter().position(|&c| c == s))
-        .unwrap_or(3);
     let std_idx = Select::new()
         .with_prompt("C++ 标准")
-        .default(std_default)
+        .default(3)
         .items(&std_choices)
         .interact()?;
     let std = (std_idx != 0).then(|| std_choices[std_idx].to_string());
 
     let type_choices = ["executable", "static", "shared"];
-    let existing_kind = ex.and_then(|c| c.targets.first()).map(|t| t.kind);
-    let type_default = match existing_kind {
-        Some(TargetKind::Executable) | None => 0,
-        Some(TargetKind::Static) => 1,
-        Some(TargetKind::Shared) => 2,
-    };
     let t_idx = Select::new()
         .with_prompt("目标类型")
-        .default(type_default)
+        .default(0)
         .items(&type_choices)
         .interact()?;
     let kind = match t_idx {
@@ -83,23 +57,16 @@ pub fn run(name_hint: Option<&str>, output: &Path, reset: bool) -> Result<()> {
 
     let tname: String = Input::new()
         .with_prompt("目标名")
-        .default(
-            ex.and_then(|c| c.targets.first())
-                .map(|t| t.name.clone())
-                .unwrap_or_else(|| name.clone()),
-        )
+        .default(name.clone())
         .interact_text()?;
 
     let default_src = match kind {
         TargetKind::Executable => "src/main.cpp",
         _ => "src/lib.cpp",
     };
-    let existing_src = ex
-        .and_then(|c| c.targets.first())
-        .map(|t| t.sources.join(", "));
     let sources: String = Input::new()
         .with_prompt("源文件（逗号分隔）")
-        .default(existing_src.unwrap_or_else(|| default_src.to_string()))
+        .default(default_src.to_string())
         .interact_text()?;
     let sources: Vec<String> = sources
         .split(',')
@@ -111,25 +78,16 @@ pub fn run(name_hint: Option<&str>, output: &Path, reset: bool) -> Result<()> {
 
     let tests = Confirm::new()
         .with_prompt("启用 CTest 测试")
-        .default(ex.map(|c| !c.tests.is_empty()).unwrap_or(false))
+        .default(false)
         .interact()?;
 
     let packaging = Confirm::new()
         .with_prompt("启用 CPack 打包")
-        .default(ex.map(|c| c.project.packaging).unwrap_or(false))
+        .default(false)
         .interact()?;
 
     let mod_choices = ["warnings", "utils", "toolchain"];
-    let existing_mods: Vec<&str> = ex
-        .map(|c| c.project.modules.iter().map(|s| s.as_str()).collect())
-        .unwrap_or_default();
-    let mod_defaults: Vec<bool> = mod_choices
-        .iter()
-        .map(|m| {
-            existing_mods.contains(m)
-                || (m == &"toolchain" && ex.and_then(|c| c.toolchain.as_ref()).is_some())
-        })
-        .collect();
+    let mod_defaults: Vec<bool> = mod_choices.iter().map(|_| false).collect();
     let mod_idx = MultiSelect::new()
         .with_prompt("附加 cmake 模块（可回车跳过）")
         .items(&mod_choices)
@@ -158,13 +116,9 @@ pub fn run(name_hint: Option<&str>, output: &Path, reset: bool) -> Result<()> {
                 .collect();
             let skip_idx = items.len();
             items.push("跳过，不配置工具链".to_string());
-            let default = ex
-                .and_then(|c| c.toolchain.as_ref())
-                .and_then(|t| rules.iter().position(|(_, r)| r.name == t.name))
-                .unwrap_or(skip_idx);
             let sel = Select::new()
                 .with_prompt("选择工具链模板")
-                .default(default)
+                .default(skip_idx)
                 .items(&items)
                 .interact()?;
             (sel < skip_idx).then(|| toolchain_from_rule(&rules[sel].1))
@@ -195,11 +149,9 @@ pub fn run(name_hint: Option<&str>, output: &Path, reset: bool) -> Result<()> {
         project: Project {
             name,
             version,
-            cmake_minimum_required: ex
-                .map(|c| c.project.cmake_minimum_required.clone())
-                .unwrap_or_else(|| "3.20".to_string()),
+            cmake_minimum_required: "3.20".to_string(),
             languages,
-            description: ex.and_then(|c| c.project.description.clone()),
+            description: None,
             std,
             modules,
             packaging,
@@ -218,15 +170,6 @@ pub fn run(name_hint: Option<&str>, output: &Path, reset: bool) -> Result<()> {
         toolchain,
     };
     cfg.normalize();
-
-    let toml_path = output.join("project.toml");
-    std::fs::create_dir_all(toml_path.parent().unwrap())?;
-    let content = format!(
-        "# Generated by cmaketool\n{}",
-        toml::to_string_pretty(&cfg).context("序列化配置失败")?
-    );
-    std::fs::write(&toml_path, content)?;
-    println!("  ✓ {}", toml_path.display());
 
     crate::generate::run(&cfg, output)
 }
@@ -324,21 +267,6 @@ pub(crate) fn select_packages(output: &Path) -> Result<Vec<Package>> {
         }
     }
     Ok(packages)
-}
-
-pub(crate) fn load_existing(output: &Path) -> Result<Option<Config>> {
-    let path = output.join("project.toml");
-    if !path.exists() {
-        return Ok(None);
-    }
-    let text = std::fs::read_to_string(&path)?;
-    match toml::from_str(&text) {
-        Ok(cfg) => Ok(Some(cfg)),
-        Err(e) => {
-            eprintln!("警告: 读取 {} 失败，改用默认值: {e}", path.display());
-            Ok(None)
-        }
-    }
 }
 
 fn default_system_package(name: &str) -> Package {
@@ -558,14 +486,7 @@ fn append_deps_block(output: &Path, new_pkgs: &[Package]) -> Result<()> {
         body.push_str(&crate::modules::render_deps_target_block(new_pkgs));
         body.push_str("endfunction()\n");
         std::fs::create_dir_all(deps_path.parent().unwrap())?;
-        std::fs::write(
-            &deps_path,
-            format!(
-                "{}\n{body}{}",
-                crate::generate::REGION_BEGIN,
-                crate::generate::REGION_END
-            ),
-        )?;
+        std::fs::write(&deps_path, body)?;
         println!("  ✓ {}", deps_path.display());
         ensure_cmakelists_hook(output)?;
         return Ok(());

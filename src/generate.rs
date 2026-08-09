@@ -640,68 +640,13 @@ fn placeholder_test(path: &str) -> String {
     }
 }
 
-pub(crate) const REGION_BEGIN: &str = "# ===== cmaketool 自动生成区域 BEGIN =====";
-pub(crate) const REGION_END: &str = "# ===== cmaketool 自动生成区域 END =====\n";
-
-/// 把生成内容包进自动生成区域标记（新文件 / 整体覆写时的形态）。
-fn wrap_region(content: &str) -> String {
-    let mut s = String::new();
-    s.push_str(REGION_BEGIN);
-    s.push('\n');
-    s.push_str(content);
-    if !content.ends_with('\n') {
-        s.push('\n');
-    }
-    s.push_str(REGION_END);
-    s
-}
-
-/// 行级合并：已存在文件保留标记外的用户内容，仅替换标记内区域。
-/// 文件不存在或标记缺失/错位时整体覆写（wrap_region）并告警。
-fn merge_generated(path: &Path, body: &str) -> Result<String> {
-    if !path.exists() {
-        return Ok(wrap_region(body));
-    }
-    let old = std::fs::read_to_string(path)?;
-    let old_lines: Vec<&str> = old.split('\n').collect();
-    let bi = old_lines.iter().position(|l| l.contains(REGION_BEGIN));
-    let ei = old_lines.iter().position(|l| l.contains(REGION_END.trim_end()));
-    let (Some(bi), Some(ei)) = (bi, ei) else {
-        eprintln!("警告: {} 无自动生成区域标记，整体覆写", path.display());
-        return Ok(wrap_region(body));
-    };
-    if ei <= bi {
-        eprintln!("警告: {} 自动生成区域标记异常，整体覆写", path.display());
-        return Ok(wrap_region(body));
-    }
-    let prefix = old_lines[0..=bi].join("\n") + "\n";
-    let suffix = old_lines[ei..].join("\n");
-    let body = if body.ends_with('\n') {
-        body.to_string()
-    } else {
-        format!("{body}\n")
-    };
-    Ok(prefix + &body + &suffix)
-}
-
-/// 标记保护类文件：CMakeLists.txt 与所有 cmake/*.cmake。
-fn is_region_protected(rel: &Path) -> bool {
-    rel == Path::new("CMakeLists.txt")
-        || rel.extension().map(|e| e == "cmake").unwrap_or(false)
-}
-
 pub fn write_files(files: &GeneratedFiles, output: &Path) -> Result<()> {
     for (rel, content) in files {
         let path = output.join(rel);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let to_write = if is_region_protected(rel) {
-            merge_generated(&path, content)?
-        } else {
-            content.clone()
-        };
-        std::fs::write(&path, to_write)?;
+        std::fs::write(&path, content)?;
     }
     Ok(())
 }
@@ -1256,92 +1201,5 @@ mod tests {
         assert!(!files.iter().any(|(p, _)| p.as_path() == Path::new("cmake/deps.cmake")));
         let text = cmake(&cfg);
         assert!(!text.contains("include(cmake/deps.cmake)"));
-    }
-
-    fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("cmt-region-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn files_of(rel: &str, content: &str) -> GeneratedFiles {
-        vec![(PathBuf::from(rel), content.to_string())]
-    }
-
-    #[test]
-    fn region_wrap_new_file() {
-        let dir = temp_dir("new");
-        write_files(&files_of("CMakeLists.txt", "cmake_minimum_required(VERSION 3.20)\n"), &dir).unwrap();
-        let text = std::fs::read_to_string(dir.join("CMakeLists.txt")).unwrap();
-        assert!(text.starts_with(REGION_BEGIN));
-        assert!(text.ends_with(REGION_END));
-        let body: String = text
-            .strip_prefix(&format!("{REGION_BEGIN}\n"))
-            .unwrap()
-            .strip_suffix(REGION_END)
-            .unwrap()
-            .to_string();
-        assert!(body.contains("cmake_minimum_required(VERSION 3.20)"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn region_merge_preserves_user_head_tail() {
-        let dir = temp_dir("merge");
-        write_files(&files_of("CMakeLists.txt", "cmake_minimum_required(VERSION 3.20)\n"), &dir).unwrap();
-        let path = dir.join("CMakeLists.txt");
-        let old = std::fs::read_to_string(&path).unwrap();
-        let edited = format!("# 用户头部注释\n{old}# 用户尾部注释\n");
-        std::fs::write(&path, edited).unwrap();
-
-        write_files(&files_of("CMakeLists.txt", "cmake_minimum_required(VERSION 3.30)\n"), &dir).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("# 用户头部注释"));
-        assert!(text.contains("# 用户尾部注释"));
-        assert!(text.contains("cmake_minimum_required(VERSION 3.30)"));
-        assert!(!text.contains("cmake_minimum_required(VERSION 3.20)"));
-        assert_eq!(text.matches(REGION_BEGIN).count(), 1);
-        assert_eq!(text.matches(REGION_END.trim_end()).count(), 1);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn region_no_marker_overwrite() {
-        let dir = temp_dir("nomark");
-        let path = dir.join("CMakeLists.txt");
-        std::fs::write(&path, "# 旧的手写内容\ncmake_minimum_required(VERSION 3.0)\n").unwrap();
-        write_files(&files_of("CMakeLists.txt", "cmake_minimum_required(VERSION 3.20)\n"), &dir).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains(REGION_BEGIN));
-        assert!(text.contains("cmake_minimum_required(VERSION 3.20)"));
-        assert!(!text.contains("cmake_minimum_required(VERSION 3.0)"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn region_missing_end_fallback() {
-        let dir = temp_dir("noend");
-        let path = dir.join("CMakeLists.txt");
-        std::fs::write(&path, format!("{REGION_BEGIN}\n用户内容没有 END 标记\n")).unwrap();
-        write_files(&files_of("CMakeLists.txt", "cmake_minimum_required(VERSION 3.20)\n"), &dir).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains(REGION_END.trim_end()));
-        assert!(text.contains("cmake_minimum_required(VERSION 3.20)"));
-        assert!(!text.contains("用户内容没有 END 标记"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn region_json_overwrite() {
-        let dir = temp_dir("json");
-        let path = dir.join("CMakePresets.json");
-        std::fs::write(&path, "{\"old\": true}\n").unwrap();
-        write_files(&files_of("CMakePresets.json", "{\"version\": 3}\n"), &dir).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(!text.contains(REGION_BEGIN));
-        assert!(text.contains("{\"version\": 3}"));
-        assert!(!text.contains("old"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
