@@ -28,16 +28,19 @@ cmaketool list-custom    # 列出中心仓库 custom 包
 cmaketool validate       # 校验中心仓库 custom 规则
 ```
 
-## .cmaketool 持久化
+## project.toml 持久化
 
-`cmaketool init` 会把你的选项保存到 `.cmaketool/project.toml`。再次运行
+`cmaketool init` 会把你的选项保存到项目根目录的 `project.toml`。再次运行
 `cmaketool init` 时自动读取该文件作为提示的初始值，实现迭代修改；加
 `--reset` 可忽略已保存配置重新开始。
 
 ```bash
 cmaketool init -o myproj        # 首次，交互提问
-cd myproj && cmaketool init     # 再次运行：默认值来自 .cmaketool/project.toml
+cd myproj && cmaketool init     # 再次运行：默认值来自 project.toml
 ```
+
+该文件同时也是 `cmaketool generate` 的合法配置，可直接复用：
+`cmaketool generate myproj/project.toml`。
 
 ## 配置文件示例
 
@@ -100,7 +103,7 @@ vcpkg，写法见下节「依赖管理」。
 ## 依赖管理
 
 项目依赖支持三种来源。`cmaketool init` 的「依赖类别」步骤可以反复进入、
-自由组合；`.cmaketool/project.toml` 中每个包用 `source` 字段区分来源。
+自由组合；`project.toml` 中每个包用 `source` 字段区分来源。
 
 | 来源 | `source` | 获取方式 | 集成方式 |
 | ---- | -------- | -------- | -------- |

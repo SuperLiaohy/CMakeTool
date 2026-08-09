@@ -21,7 +21,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// 交互式引导生成项目（再次运行会读取 .cmaketool/project.toml 作为默认值）
+    /// 交互式引导生成项目（再次运行会读取 project.toml 作为默认值）
     Init {
         /// 输出目录
         #[arg(short, long, default_value = ".")]
@@ -29,7 +29,7 @@ enum Command {
         /// 预填项目名（跳过提问）
         #[arg(long)]
         name: Option<String>,
-        /// 忽略 .cmaketool 中已保存的配置
+        /// 忽略 project.toml 中已保存的配置
         #[arg(long)]
         reset: bool,
     },
