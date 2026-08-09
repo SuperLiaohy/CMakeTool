@@ -1,119 +1,79 @@
 # cmaketool
 
-CMake 文件生成器：根据声明式配置生成 CMakeLists.txt、.cmake 模块和项目骨架，
-支持 system / custom / vcpkg 三类依赖来源。
+CMake 文件生成器：交互式或命令行创建 CMakeLists.txt、.cmake 模块和项目骨架，
+管理 system / custom / vcpkg 三类依赖来源。
 
-## 三种模式
-
-```bash
-# 1. 交互式引导
-cmaketool init
-
-# 2. 配置文件生成
-cmaketool generate demo.toml
-
-# 3. 手动参数生成
-cmaketool new -n demo --std c++17 -t executable \
-  --sources src/main.cpp --include include \
-  --package OpenMP --tests --packaging \
-  --module warnings --module deps --module utils \
-  --toolchain arm-none-eabi
-```
-
-其他命令：
+## 命令总览
 
 ```bash
+cmaketool init [-o <dir>] [--name <name>]   # 交互式创建项目，全量生成文件
+cmaketool deps [-o <dir>]                   # 交互式增量追加依赖到 cmake/deps.cmake
+cmaketool new -n <name> ...                 # 手动参数直接生成
+
+# 仓库与模块管理
 cmaketool list-modules   # 查看可用 cmake 模块
 cmaketool list-custom    # 列出中心仓库 custom 包
-cmaketool validate       # 校验中心仓库 custom 规则
+cmaketool validate       # 校验中心仓库规则
 ```
 
-## project.toml 持久化
+> **注意：`init` 会全量覆盖。** `cmaketool init` 在已生成过的目录上再次运行
+> 时，会以本次交互的选择**重新生成** `CMakeLists.txt` 和 `cmake/*.cmake`
+> 全部文件，之前的自定义修改会被覆盖。项目内已有源文件（如 `src/main.cpp`）
+> 不会被覆盖或删除。如只需增量加依赖，用 `cmaketool deps`，不要重跑 `init`。
 
-`cmaketool init` 会把你的选项保存到项目根目录的 `project.toml`。再次运行
-`cmaketool init` 时自动读取该文件作为提示的初始值，实现迭代修改；加
-`--reset` 可忽略已保存配置重新开始。
+## 交互式创建（init）
 
 ```bash
-cmaketool init -o myproj        # 首次，交互提问
-cd myproj && cmaketool init     # 再次运行：默认值来自 project.toml
+cmaketool init                # 在当前目录交互提问
+cmaketool init -o myproj      # 在 myproj/ 下创建
+cmaketool init --name demo    # 跳过项目名提问，其余仍交互
 ```
 
-该文件同时也是 `cmaketool generate` 的合法配置，可直接复用：
-`cmaketool generate myproj/project.toml`。
+提问流程：项目名、版本号、语言、C++ 标准、目标类型（executable / static /
+shared）、目标名、源文件、依赖选择（见下节）、是否启用 CTest / CPack、
+附加 cmake 模块。选中了依赖时，每个 target 会生成 `cmt_setup_deps(<target>)`
+调用，勾选 warnings 时再生成 `cmt_enable_warnings(<target>)`。
 
-## 配置文件示例
+## 增量添加依赖（deps）
 
-```toml
-[project]
-name = "demo"
-version = "1.2.0"
-description = "Demo project"
-cmake_minimum_required = "3.21"
-languages = ["C", "CXX"]
-std = "c++17"
+`cmaketool deps` 在已有项目上**增量追加**依赖，不重写整个文件（项目需已有
+`CMakeLists.txt`，否则提示先运行 `init`）：
 
-packaging = true
-modules = ["warnings", "deps", "utils"]
-
-[[packages]]
-name = "OpenMP"
-components = ["omp"]
-required = true
-
-[[packages]]
-name = "Boost"
-link_name = "boost"
-
-[toolchain]
-name = "arm-none-eabi"
-system_name = "Generic"
-system_processor = "arm"
-sysroot = "/opt/arm-none-eabi"
-c_flags = ["-mcpu=cortex-m4", "-mthumb"]
-cxx_flags = ["-mcpu=cortex-m4", "-mthumb"]
-linker_flags = ["-specs=nosys.specs"]
-
-[[targets]]
-name = "demo"
-type = "executable"          # executable | static | shared
-sources = ["src/main.cpp"]
-includes = ["include"]
-defines = ["DEMO_VERSION=\"1.2\""]
-link_packages = ["OpenMP"]
-
-[[targets]]
-name = "demo_core"
-type = "static"
-sources = ["src/lib.cpp"]
-headers = ["include/demo.hpp"]
-link_libs = ["m"]
-
-[[tests]]
-name = "core_test"
-sources = ["tests/test.cpp"]
-link_targets = ["demo_core"]
+```bash
+cd myproj
+cmaketool deps
 ```
 
-配置里列出的源文件如果不存在，会自动生成占位文件（可执行 main / 库函数 / 测试骨架）。
+行为要点：
 
-`[[packages]]` 默认是 system 来源（find_package），也可声明为 custom 或
-vcpkg，写法见下节「依赖管理」。
+- **从空选择开始**：交互列表不预选已有依赖，每次勾选的都是要新加的。
+- **只增不移**：没有移除依赖的入口；需要移除时手动编辑 `cmake/deps.cmake`，
+  或重跑 `init` 重新选择。
+- **追加到 `cmake/deps.cmake`**：新包插入守卫内全局声明段与
+  `endfunction()` 前的 target 配置段，已有内容原样保留。
+- **去重**：已存在的依赖（custom 看 `third_party/<name>/`，vcpkg 看
+  `vcpkg.json`，system 看 `deps.cmake` 的 system 段）会提示「已在项目中，
+  跳过」。
+- **fresh 场景**：项目里还没有 `cmake/deps.cmake` 时自动创建，并给
+  `CMakeLists.txt` 打钩子（`include(cmake/deps.cmake)` + 每个 target 后
+  `cmt_setup_deps(<name>)`）。
 
-## 依赖管理
+custom 包复制到 `third_party/`，vcpkg 包合并进 `vcpkg.json`。新增 vcpkg
+依赖但项目预设里还没有 vcpkg 工具链时，会提示重新运行 `init` 以启用。
 
-项目依赖支持三种来源。`cmaketool init` 的「依赖类别」步骤可以反复进入、
-自由组合；`project.toml` 中每个包用 `source` 字段区分来源。
+## 依赖三来源
 
-| 来源 | `source` | 获取方式 | 集成方式 |
-| ---- | -------- | -------- | -------- |
-| system | `system` | find_package 查找系统已安装的库 | `find_package(...)`，target 链接 `<name>::<name>` |
-| custom | `custom` | 中心仓库规则 + 本地源码/产物 | `add_subdirectory` / `prebuilt` / `fetchcontent` |
-| vcpkg | `vcpkg` | vcpkg 包管理器（manifest 模式） | 生成 `vcpkg.json` + `CMakePresets.json` |
+依赖在 init / deps 的「依赖类别」步骤选择，三类可自由组合：
+
+| 来源 | 获取方式 | 集成方式 |
+| ---- | -------- | -------- |
+| system | find_package 查找系统已安装的库 | `find_package(...)`，target 链接 `<name>::<name>` |
+| custom | 中心仓库规则 + 本地源码/产物 | `add_subdirectory` / `prebuilt` / `fetchcontent` |
+| vcpkg | vcpkg 包管理器（manifest 模式） | 生成 `vcpkg.json` + `CMakePresets.json` |
 
 三类来源可以混用：system 包走 find_package，custom 包拷入 `third_party/`
 后按规则集成，vcpkg 包声明在 manifest 里、经 vcpkg 工具链安装后按
-`<port>::<port>` 链接。
+`<name>::<link_name>` 链接。
 
 ### 中心仓库
 
@@ -138,9 +98,9 @@ custom 依赖来自中心仓库的 `<root>/custom/<pkg>/`：
 └── src/             # 源码或预编译产物
 ```
 
-`cmaketool init` 选中 custom 包后，把 `src/` 递归复制到项目的
-`third_party/<pkg>/`，并顺带复制 `cmaketool.toml` 用于溯源。目标目录已存在
-时直接跳过，不覆盖（幂等）。规则 name 与目录名不一致时只提示、不报错。
+选中 custom 包后，把 `src/` 递归复制到项目的 `third_party/<pkg>/`，并顺带
+复制 `cmaketool.toml` 用于溯源。目标目录已存在时直接跳过，不覆盖（幂等）。
+规则 name 与目录名不一致时只提示、不报错。
 
 配套命令：
 
@@ -155,7 +115,7 @@ custom 依赖来自中心仓库的 `<root>/custom/<pkg>/`：
 | ---- | ---- | ---- |
 | `name` | 是 | 包名，应与目录名一致 |
 | `integration` | 是 | 集成方式：`add_subdirectory` / `prebuilt` / `fetchcontent` |
-| `description` | 否 | 描述，`list-custom` 和 init 选择界面中展示 |
+| `description` | 否 | 描述，`list-custom` 和 init/deps 选择界面中展示 |
 | `version` | 否 | 版本号；fetchcontent 时作为 `GIT_TAG`，未声明则用 `main` |
 | `target` | 否 | 要链接的 CMake target，缺省为包名 |
 | `subdir` | 否 | `add_subdirectory` 的相对路径（相对 `third_party/<pkg>/`），缺省 `"."` |
@@ -246,16 +206,11 @@ triplet = ""            # 交叉编译时的目标 triplet
 version = "10.2.1"      # 展示用
 ```
 
-`cmaketool init` 选择「vcpkg 包管理器」类别后列出中心仓库中的 vcpkg 包，
-选中后生成 `vcpkg.json`（manifest 模式）和 `CMakePresets.json`，`init` 与
-`generate` 都会输出这两个文件；CMakeLists.txt 里只留 vcpkg 依赖的说明注释。
-
-生成的 `vcpkg.json`：
+选择 vcpkg 包后生成 `vcpkg.json`（manifest 模式，顶层只有 `dependencies`，
+每项仅 `name`，配置了 features 时附带）：
 
 ```json
 {
-  "name": "demo",
-  "version": "0.1.0",
   "dependencies": [
     { "name": "fmt", "features": ["unicode"] },
     { "name": "sdl2" }
@@ -263,44 +218,27 @@ version = "10.2.1"      # 展示用
 }
 ```
 
-`CMakePresets.json` 的 default preset 直接启用 vcpkg 工具链
-（`${env.VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake`），配置命令简化为：
+`deps.cmake` 里为每个 vcpkg 包生成 `find_package(<port> CONFIG REQUIRED)`，
+`target_link_libraries` 链接 `<name>::<link_name>`（link_name 缺省用 name）。
+manifest 只负责声明与安装，vcpkg 工具链由 `CMakePresets.json` 启用。
 
-```bash
-cmake --preset default
-cmake --build build
-```
-
-manifest 只负责声明与安装，`fmt::fmt` 这类目标还需要在 CMakeLists.txt 里自行
-调用对应的 `find_package(fmt CONFIG REQUIRED)` 才可用。
-
-若项目同时配了交叉编译工具链，预设会追加 `VCPKG_CHAINLOAD_TOOLCHAIN_FILE`
-指向 `cmake/toolchain.cmake`，让 vcpkg 工具链加载自定义工具链；vcpkg 包声明了
-`triplet` 时还会写入 `VCPKG_TARGET_TRIPLET`：
+`CMakePresets.json` 有 vcpkg 包时，base 预设的 `cacheVariables` 写入 vcpkg
+工具链；若同时配了交叉编译工具链，会追加 `VCPKG_CHAINLOAD_TOOLCHAIN_FILE`
+指向 `cmake/toolchain.cmake`，让 vcpkg 工具链加载自定义工具链；vcpkg 包
+声明了 `triplet` 时还会写入 `VCPKG_TARGET_TRIPLET`：
 
 ```json
 "cacheVariables": {
-  "CMAKE_TOOLCHAIN_FILE": "${env.VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+  "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
   "VCPKG_CHAINLOAD_TOOLCHAIN_FILE": "${sourceDir}/cmake/toolchain.cmake",
   "VCPKG_TARGET_TRIPLET": "arm64-linux"
 }
 ```
 
-配置文件中 vcpkg 包的写法：
-
-```toml
-[[packages]]
-name = "fmt"            # 链接名，生成 fmt::fmt
-source = "vcpkg"
-port = "fmt"            # vcpkg 端口名，缺省用 name
-features = ["unicode"]  # 端口 features
-triplet = "arm64-linux" # 交叉编译时的目标 triplet
-```
-
 ### toolchain：中心仓库模板
 
 工具链不再逐项填写，而是从中心仓库的 `<root>/toolchains/<name>/cmaketool.toml`
-选择模板。模板字段与 `[toolchain]` 配置节一致：
+选择模板。模板字段：
 
 ```toml
 # <root>/toolchains/arm-none-eabi/cmaketool.toml
@@ -316,23 +254,124 @@ cxx_flags = []
 linker_flags = ["-specs=nosys.specs"]
 ```
 
-`cmaketool init` 勾选 toolchain 模块后从模板列表选择（选项末尾可
-「跳过，不配置工具链」）；中心仓库没有模板时提示后跳过，不阻塞流程。
-`cmaketool validate` 会一并校验 toolchains 模板。
+init 勾选 toolchain 模块后从模板列表选择（选项末尾可「跳过，不配置工具链」）；
+中心仓库没有模板时提示后跳过，不阻塞流程。`cmaketool validate` 会一并校验
+toolchains 模板。
+
+## 生成文件结构
+
+以 `cmaketool init`（选中 OpenMP + zlib + warnings）为例：
+
+```
+myproj/
+├── CMakeLists.txt
+├── CMakePresets.json            # 总是生成
+├── vcpkg.json                   # 有 vcpkg 包时
+├── cmake/
+│   ├── deps.cmake               # deps 模块（有依赖时）
+│   ├── compiler_flags.cmake     # warnings 模块
+│   └── utils.cmake              # utils 模块（如勾选）
+├── third_party/
+│   └── zlib/                    # custom 包（复制自中心仓库）
+└── src/
+    └── main.cpp                 # 占位源文件（已存在则保留）
+```
+
+`CMakeLists.txt` 依赖区：
+
+```cmake
+# ---------- 依赖 ----------
+# 每个 target 调用 cmt_setup_deps(<target>) 完成依赖配置
+include(cmake/deps.cmake)
+```
+
+每个 target 后：
+
+```cmake
+# target: demo
+add_executable(demo src/main.cpp)
+cmt_setup_deps(demo)
+cmt_enable_warnings(demo)   # 勾选 warnings 模块时
+```
+
+`cmake/deps.cmake` 结构：`function(cmt_setup_deps target)` 守卫内全局声明
+（system find_package / custom add_subdirectory+FetchContent / vcpkg
+find_package CONFIG），target 段 prebuilt include/lib/define +
+`target_link_libraries(${target} PRIVATE ...)`：
+
+```cmake
+# Generated by cmaketool — 集中管理三方依赖
+# 用法: 在 CMakeLists.txt 中为每个 target 调用 cmt_setup_deps(<target>)
+
+function(cmt_setup_deps target)
+    # 全局依赖声明（首次调用时执行，避免重复 add_subdirectory/find_package）
+    if(NOT CMT_DEPS_GLOBALS_DONE)
+        set(CMT_DEPS_GLOBALS_DONE TRUE CACHE INTERNAL "cmaketool deps globals initialized")
+        # ---------- system ----------
+        find_package(OpenMP REQUIRED)
+
+        # ---------- custom ----------
+        add_subdirectory(third_party/zlib/.)
+
+    endif()
+
+    # ---------- target 依赖配置 ----------
+    target_link_libraries(${target} PRIVATE OpenMP::OpenMP zlibstatic)
+endfunction()
+```
+
+`CMakePresets.json` 总是生成，base（hidden）承载公共 cacheVariables/binaryDir，
+debug/release 通过 `inherits` 继承，仅各自声明 `CMAKE_BUILD_TYPE`：
+
+```json
+"configurePresets": [
+  { "name": "base", "hidden": true, "displayName": "基础配置", "binaryDir": "${sourceDir}/build", "cacheVariables": { } },
+  { "name": "debug", "inherits": "base", "displayName": "Debug", "binaryDir": "${sourceDir}/build/debug", "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" } },
+  { "name": "release", "inherits": "base", "displayName": "Release", "binaryDir": "${sourceDir}/build/release", "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" } }
+],
+"buildPresets": [
+  { "name": "debug", "configurePreset": "debug" },
+  { "name": "release", "configurePreset": "release" }
+]
+```
+
+配置命令：
+
+```bash
+cmake --preset debug
+cmake --build build/debug --preset debug
+```
+
+有 vcpkg 包时 base 预设 `cacheVariables` 写入
+`"CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake"`；
+有 toolchain 时写入 `"CMAKE_TOOLCHAIN_FILE": "${sourceDir}/cmake/toolchain.cmake"`。
 
 ## 可用模块
 
 | 模块名 | 生成文件 | 说明 |
 | ------ | -------- | ---- |
 | `warnings` | `cmake/compiler_flags.cmake` | `cmt_enable_warnings(target)` 编译器警告开关 |
-| `deps` | `cmake/deps.cmake` | 集中管理 find_package 调用 |
+| `deps` | `cmake/deps.cmake` | `cmt_setup_deps(target)` 集中管理 find_package/三方依赖 |
 | `utils` | `cmake/utils.cmake` | `cmt_message(msg)` 等工具函数 |
 | `toolchain` | `cmake/toolchain.cmake` | 交叉编译工具链（从中心仓库模板选择，可跳过；或用 `new --toolchain <前缀>`） |
 
-`[toolchain]` 节存在（或在 `new` 中传 `--toolchain`）即自动生成工具链文件，
-配置时用 `-DCMAKE_TOOLCHAIN_FILE=cmake/toolchain.cmake` 启用，编译器默认推导为
+`new` 中传 `--toolchain` 自动附加 toolchain 模块并生成工具链文件，配置时用
+`-DCMAKE_TOOLCHAIN_FILE=cmake/toolchain.cmake` 启用；编译器默认推导为
 `<name>-gcc` / `<name>-g++`，处理器架构默认取名称第一段（如 arm-none-eabi → arm）。
-`cmaketool init` 中从中心仓库 `toolchains/` 模板选择。
+
+## 手动参数生成（new）
+
+```bash
+cmaketool new -n demo --std c++17 -t executable \
+  --sources src/main.cpp --include include \
+  --package OpenMP --tests --packaging \
+  --module warnings --module utils \
+  --toolchain arm-none-eabi
+```
+
+`--module deps` 会自动加入（不必显式传）。其他选项：`--define <FOO=1>`、
+`--link-lib <m>`（可重复）、`--output <dir>`。源文件未指定时默认
+`src/main.cpp`（可执行）或 `src/lib.cpp`（库）。
 
 ## 生成能力
 
