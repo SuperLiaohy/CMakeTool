@@ -2,8 +2,7 @@ use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
 
 use crate::config::{
-    BuildType, Config, CustomDep, CustomIntegration, Package, PkgSource, Target, TargetKind,
-    Toolchain,
+    Config, CustomDep, CustomIntegration, Package, PkgSource, Target, TargetKind, Toolchain,
 };
 
 pub(crate) fn is_system(pk: &Package) -> bool {
@@ -162,7 +161,7 @@ fn render_cmakelists(cfg: &Config, use_deps_module: bool) -> String {
         if cfg.packages.iter().any(|p| p.source == PkgSource::Vcpkg) {
             s.push_str("# ---------- vcpkg 依赖 ----------\n");
             s.push_str("# 使用 vcpkg manifest 模式，依赖声明见 vcpkg.json\n");
-            s.push_str("# 配置时请使用 CMakePresets.json 的 default preset 以启用 vcpkg 工具链\n");
+            s.push_str("# 使用 cmake --preset <debug|release> 启用 vcpkg 工具链\n");
             for pk in cfg.packages.iter().filter(|p| p.source == PkgSource::Vcpkg) {
                 s.push_str(&vcpkg_find_package_line(pk));
             }
@@ -459,7 +458,7 @@ pub(crate) fn vcpkg_find_package_line(pk: &Package) -> String {
     format!("find_package({port} CONFIG REQUIRED)\n")
 }
 
-/// vcpkg manifest（vcpkg.json）：port 用 Package.port（无则包名），features 非空才输出。
+/// vcpkg manifest（vcpkg.json）：顶层仅 dependencies，每项只输出 name（port 缺省用包名）。
 fn render_vcpkg_json(cfg: &Config) -> Result<String> {
     let deps: Vec<serde_json::Value> = cfg
         .packages
@@ -467,16 +466,10 @@ fn render_vcpkg_json(cfg: &Config) -> Result<String> {
         .filter(|p| p.source == PkgSource::Vcpkg)
         .map(|p| {
             let name = p.port.clone().unwrap_or_else(|| p.name.clone());
-            if p.features.is_empty() {
-                serde_json::json!({ "name": name })
-            } else {
-                serde_json::json!({ "name": name, "features": p.features })
-            }
+            serde_json::json!({ "name": name })
         })
         .collect();
     let doc = serde_json::json!({
-        "name": cfg.project.name,
-        "version": cfg.project.version,
         "dependencies": deps,
     });
     serde_json::to_string_pretty(&doc).map_err(Into::into)
@@ -495,7 +488,7 @@ fn toolchain_cache_vars(cfg: &Config) -> serde_json::Map<String, serde_json::Val
         (true, true) => {
             vars.insert(
                 "CMAKE_TOOLCHAIN_FILE".to_string(),
-                serde_json::json!("${env.VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake"),
+                serde_json::json!("$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake"),
             );
             vars.insert(
                 "VCPKG_CHAINLOAD_TOOLCHAIN_FILE".to_string(),
@@ -513,7 +506,7 @@ fn toolchain_cache_vars(cfg: &Config) -> serde_json::Map<String, serde_json::Val
         (true, false) => {
             vars.insert(
                 "CMAKE_TOOLCHAIN_FILE".to_string(),
-                serde_json::json!("${env.VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake"),
+                serde_json::json!("$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake"),
             );
         }
         (false, true) => {
@@ -528,13 +521,9 @@ fn toolchain_cache_vars(cfg: &Config) -> serde_json::Map<String, serde_json::Val
 }
 
 /// CMakePresets.json：base 基类承载公共 cacheVariables/binaryDir，
-/// debug/release/default 通过 inherits 继承，仅各自声明 CMAKE_BUILD_TYPE。
+/// debug/release 通过 inherits 继承，仅各自声明 CMAKE_BUILD_TYPE。
 fn render_cmake_presets(cfg: &Config) -> Result<String> {
     let toolchain_vars = toolchain_cache_vars(cfg);
-    let bt = match cfg.project.build_type {
-        BuildType::Release => "Release",
-        BuildType::Debug => "Debug",
-    };
 
     let doc = serde_json::json!({
         "version": 3,
@@ -543,12 +532,10 @@ fn render_cmake_presets(cfg: &Config) -> Result<String> {
             { "name": "base", "hidden": true, "displayName": "基础配置", "binaryDir": "${sourceDir}/build", "cacheVariables": toolchain_vars },
             { "name": "debug", "inherits": "base", "displayName": "Debug", "binaryDir": "${sourceDir}/build/debug", "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" } },
             { "name": "release", "inherits": "base", "displayName": "Release", "binaryDir": "${sourceDir}/build/release", "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" } },
-            { "name": "default", "inherits": "base", "displayName": format!("默认（{bt}）"), "cacheVariables": { "CMAKE_BUILD_TYPE": bt } },
         ],
         "buildPresets": [
             { "name": "debug", "configurePreset": "debug" },
             { "name": "release", "configurePreset": "release" },
-            { "name": "default", "configurePreset": "default" },
         ],
     });
     serde_json::to_string_pretty(&doc).map_err(Into::into)
@@ -760,7 +747,6 @@ mod tests {
                 std: None,
                 modules: modules.into_iter().map(String::from).collect(),
                 packaging: false,
-                build_type: BuildType::Release,
             },
             targets: vec![Target {
                 name: "demo".to_string(),
@@ -995,8 +981,8 @@ mod tests {
 
         let manifest = file(&cfg, "vcpkg.json");
         let v: serde_json::Value = serde_json::from_str(&manifest).unwrap();
-        assert_eq!(v["name"], "demo");
-        assert_eq!(v["version"], "0.1.0");
+        assert!(v.get("name").is_none());
+        assert!(v.get("version").is_none());
         assert_eq!(v["dependencies"][0]["name"], "fmt");
         assert!(v["dependencies"][0].get("features").is_none());
     }
@@ -1009,9 +995,10 @@ mod tests {
         let cfg = cfg_with(vec![pkg], vec!["fmt"]);
         let manifest = file(&cfg, "vcpkg.json");
         let v: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+        // features 不再输出，每项只有 name（name 仍用 port）
         assert_eq!(v["dependencies"][0]["name"], "fmt-real");
-        assert_eq!(v["dependencies"][0]["features"][0], "unicode");
-        assert_eq!(v["dependencies"][0]["features"][1], "clock");
+        assert!(v["dependencies"][0].get("features").is_none());
+        assert!(v.get("name").is_none());
     }
 
     #[test]
@@ -1026,7 +1013,7 @@ mod tests {
         let base_vars = &base["cacheVariables"];
         assert_eq!(
             base_vars["CMAKE_TOOLCHAIN_FILE"],
-            "${env.VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake"
+            "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake"
         );
         assert!(base_vars.get("CMAKE_BUILD_TYPE").is_none());
         assert!(base_vars.get("VCPKG_CHAINLOAD_TOOLCHAIN_FILE").is_none());
@@ -1039,12 +1026,11 @@ mod tests {
             assert_eq!(vars["CMAKE_BUILD_TYPE"], expect);
             assert!(vars.get("CMAKE_TOOLCHAIN_FILE").is_none());
         }
-
-        let d = preset(&v, "default");
-        assert_eq!(d["inherits"], "base");
-        assert_eq!(d["displayName"], "默认（Release）");
-        assert!(d.get("binaryDir").is_none());
-        assert_eq!(d["cacheVariables"]["CMAKE_BUILD_TYPE"], "Release");
+        assert!(v["configurePresets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["name"] != "default"));
         assert_build_presets(&v);
     }
 
@@ -1063,7 +1049,7 @@ mod tests {
         let base_vars = &preset(&v, "base")["cacheVariables"];
         assert_eq!(
             base_vars["CMAKE_TOOLCHAIN_FILE"],
-            "${env.VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake"
+            "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake"
         );
         assert_eq!(
             base_vars["VCPKG_CHAINLOAD_TOOLCHAIN_FILE"],
@@ -1078,9 +1064,11 @@ mod tests {
             assert_eq!(vars["CMAKE_BUILD_TYPE"], expect);
             assert!(vars.get("VCPKG_CHAINLOAD_TOOLCHAIN_FILE").is_none());
         }
-        let d = preset(&v, "default");
-        assert_eq!(d["inherits"], "base");
-        assert!(d.get("binaryDir").is_none());
+        assert!(v["configurePresets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["name"] != "default"));
     }
 
     #[test]
@@ -1107,7 +1095,7 @@ mod tests {
 
         let presets = file(&cfg, "CMakePresets.json");
         let v: serde_json::Value = serde_json::from_str(&presets).unwrap();
-        assert_eq!(v["configurePresets"].as_array().unwrap().len(), 4);
+        assert_eq!(v["configurePresets"].as_array().unwrap().len(), 3);
         // 无 vcpkg/toolchain 时 base 的 cacheVariables 为空对象
         assert_eq!(preset(&v, "base")["cacheVariables"], serde_json::json!({}));
         for (name, bt) in [("debug", "Debug"), ("release", "Release")] {
@@ -1116,9 +1104,6 @@ mod tests {
             assert_eq!(p["cacheVariables"]["CMAKE_BUILD_TYPE"], bt);
             assert!(p["cacheVariables"].get("CMAKE_TOOLCHAIN_FILE").is_none());
         }
-        let d = preset(&v, "default");
-        assert_eq!(d["inherits"], "base");
-        assert!(d.get("binaryDir").is_none());
     }
 
     #[test]
@@ -1140,27 +1125,12 @@ mod tests {
             assert_eq!(p["cacheVariables"]["CMAKE_BUILD_TYPE"], expect);
             assert!(p["cacheVariables"].get("CMAKE_TOOLCHAIN_FILE").is_none());
         }
-        assert_eq!(preset(&v, "default")["inherits"], "base");
-    }
-
-    #[test]
-    fn presets_debug_build_type_default() {
-        let mut cfg = cfg_with(vec![], vec![]);
-        cfg.project.build_type = BuildType::Debug;
-        let presets = file(&cfg, "CMakePresets.json");
-        let v: serde_json::Value = serde_json::from_str(&presets).unwrap();
-        let d = preset(&v, "default");
-        assert_eq!(d["inherits"], "base");
-        assert_eq!(d["displayName"], "默认（Debug）");
-        assert_eq!(d["cacheVariables"]["CMAKE_BUILD_TYPE"], "Debug");
-        assert!(d.get("binaryDir").is_none());
-        assert_build_presets(&v);
     }
 
     fn assert_build_presets(v: &serde_json::Value) {
         let bp = v["buildPresets"].as_array().unwrap();
-        assert_eq!(bp.len(), 3);
-        for (i, name) in ["debug", "release", "default"].iter().enumerate() {
+        assert_eq!(bp.len(), 2);
+        for (i, name) in ["debug", "release"].iter().enumerate() {
             assert_eq!(bp[i]["name"], *name);
             assert_eq!(bp[i]["configurePreset"], *name);
         }
