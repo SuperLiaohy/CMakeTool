@@ -10,6 +10,20 @@ pub(crate) fn is_system(pk: &Package) -> bool {
     pk.source == PkgSource::System
 }
 
+/// 单一判定：deps 模块是否应接管三方依赖（折叠进 cmake/deps.cmake）。
+/// 满足任一来源即激活：有 system 包、有非 prebuilt 的 custom 包、有 vcpkg 包。
+pub(crate) fn deps_module_active(cfg: &Config) -> bool {
+    cfg.project.modules.iter().any(|m| m == "deps")
+        && (cfg.packages.iter().any(is_system)
+            || cfg.packages.iter().any(|p| {
+                p.source == PkgSource::Custom
+                    && custom_dep(cfg, &p.name)
+                        .map(|d| d.integration != CustomIntegration::Prebuilt)
+                        .unwrap_or(false)
+            })
+            || cfg.packages.iter().any(|p| p.source == PkgSource::Vcpkg))
+}
+
 pub type GeneratedFiles = Vec<(PathBuf, String)>;
 
 pub const KNOWN_MODULES: [&str; 4] = ["warnings", "deps", "utils", "toolchain"];
@@ -32,8 +46,7 @@ pub fn generate(cfg: &Config, output: &Path) -> Result<GeneratedFiles> {
 
     let mut files: GeneratedFiles = Vec::new();
 
-    let use_deps_module =
-        cfg.project.modules.iter().any(|m| m == "deps") && cfg.packages.iter().any(is_system);
+    let use_deps_module = deps_module_active(cfg);
     files.push((
         PathBuf::from("CMakeLists.txt"),
         render_cmakelists(cfg, use_deps_module),
@@ -120,40 +133,40 @@ fn render_cmakelists(cfg: &Config, use_deps_module: bool) -> String {
         ));
     }
 
-    if cfg.packages.iter().any(is_system) {
-        s.push_str("# ---------- 依赖 ----------\n");
-        if use_deps_module {
-            s.push_str("include(cmake/deps.cmake)\n\n");
-        } else {
+    if use_deps_module {
+        s.push_str("# ---------- 依赖（见 cmake/deps.cmake）----------\n");
+        s.push_str("include(cmake/deps.cmake)\n\n");
+    } else {
+        if cfg.packages.iter().any(is_system) {
+            s.push_str("# ---------- 依赖 ----------\n");
             for pk in cfg.packages.iter().filter(|p| is_system(p)) {
                 s.push_str(&find_package_line(pk));
             }
             s.push('\n');
         }
-    }
 
-    let custom_pkgs: Vec<&Package> = cfg
-        .packages
-        .iter()
-        .filter(|p| p.source == PkgSource::Custom)
-        .collect();
-    if !custom_pkgs.is_empty() {
-        s.push_str("# ---------- 第三方依赖 ----------\n");
-        for pk in &custom_pkgs {
-            s.push_str(&custom_dep_block(pk, cfg));
+        let custom_pkgs: Vec<&Package> = cfg
+            .packages
+            .iter()
+            .filter(|p| p.source == PkgSource::Custom)
+            .collect();
+        if !custom_pkgs.is_empty() {
+            s.push_str("# ---------- 第三方依赖 ----------\n");
+            for pk in &custom_pkgs {
+                s.push_str(&custom_dep_block(pk, cfg));
+            }
+            s.push('\n');
         }
-        s.push('\n');
-    }
 
-    if cfg.packages.iter().any(|p| p.source == PkgSource::Vcpkg) {
-        s.push_str("# ---------- vcpkg 依赖 ----------\n");
-        s.push_str("# 使用 vcpkg manifest 模式，依赖声明见 vcpkg.json\n");
-        s.push_str("# 配置时请使用 CMakePresets.json 的 default preset 以启用 vcpkg 工具链\n");
-        for pk in cfg.packages.iter().filter(|p| p.source == PkgSource::Vcpkg) {
-            let port = pk.port.as_deref().unwrap_or(&pk.name);
-            s.push_str(&format!("find_package({port} CONFIG REQUIRED)\n"));
+        if cfg.packages.iter().any(|p| p.source == PkgSource::Vcpkg) {
+            s.push_str("# ---------- vcpkg 依赖 ----------\n");
+            s.push_str("# 使用 vcpkg manifest 模式，依赖声明见 vcpkg.json\n");
+            s.push_str("# 配置时请使用 CMakePresets.json 的 default preset 以启用 vcpkg 工具链\n");
+            for pk in cfg.packages.iter().filter(|p| p.source == PkgSource::Vcpkg) {
+                s.push_str(&vcpkg_find_package_line(pk));
+            }
+            s.push('\n');
         }
-        s.push('\n');
     }
 
     let includable: Vec<&str> = p
@@ -161,7 +174,7 @@ fn render_cmakelists(cfg: &Config, use_deps_module: bool) -> String {
         .iter()
         .map(|m| m.as_str())
         .filter(|m| *m != "toolchain")
-        .filter(|m| *m != "deps" || cfg.packages.iter().any(is_system))
+        .filter(|m| *m != "deps") // deps.cmake 由依赖折叠区 include，避免重复引入
         .collect();
     if !includable.is_empty() {
         s.push_str("# ---------- 模块 ----------\n");
@@ -306,7 +319,7 @@ fn is_custom(cfg: &Config, name: &str) -> bool {
 }
 
 /// 按包名查找 Package.custom 配置。
-fn custom_dep<'a>(cfg: &'a Config, name: &str) -> Option<&'a CustomDep> {
+pub(crate) fn custom_dep<'a>(cfg: &'a Config, name: &str) -> Option<&'a CustomDep> {
     cfg.packages
         .iter()
         .find(|p| p.name == name && p.source == PkgSource::Custom)
@@ -330,7 +343,7 @@ fn custom_link_targets(cfg: &Config, t: &Target) -> Vec<String> {
 }
 
 /// 主 CMakeLists 中 custom 包的集成文本。
-fn custom_dep_block(pk: &Package, cfg: &Config) -> String {
+pub(crate) fn custom_dep_block(pk: &Package, cfg: &Config) -> String {
     let Some(dep) = custom_dep(cfg, &pk.name) else {
         return String::new();
     };
@@ -408,6 +421,12 @@ pub(crate) fn find_package_line(pk: &Package) -> String {
     }
     line.push_str(")\n");
     line
+}
+
+/// vcpkg 包在 CMake 中的 find_package 行（port 缺省用包名，CONFIG 模式）。
+pub(crate) fn vcpkg_find_package_line(pk: &Package) -> String {
+    let port = pk.port.as_deref().unwrap_or(&pk.name);
+    format!("find_package({port} CONFIG REQUIRED)\n")
 }
 
 /// vcpkg manifest（vcpkg.json）：port 用 Package.port（无则包名），features 非空才输出。
@@ -652,6 +671,14 @@ mod tests {
     use crate::config::{CustomDep, Project};
 
     fn cfg_with(packages: Vec<Package>, link_packages: Vec<&str>) -> Config {
+        cfg_with_modules(packages, link_packages, vec![])
+    }
+
+    fn cfg_with_modules(
+        packages: Vec<Package>,
+        link_packages: Vec<&str>,
+        modules: Vec<&str>,
+    ) -> Config {
         Config {
             project: Project {
                 name: "demo".to_string(),
@@ -660,7 +687,7 @@ mod tests {
                 languages: vec!["CXX".to_string()],
                 description: None,
                 std: None,
-                modules: vec![],
+                modules: modules.into_iter().map(String::from).collect(),
                 packaging: false,
                 build_type: BuildType::Release,
             },
@@ -1033,5 +1060,84 @@ mod tests {
             assert_eq!(bp[i]["name"], *name);
             assert_eq!(bp[i]["configurePreset"], *name);
         }
+    }
+
+    fn system_pkg(name: &str) -> Package {
+        Package {
+            name: name.to_string(),
+            components: vec![],
+            link_name: None,
+            required: true,
+            source: PkgSource::System,
+            custom: None,
+            port: None,
+            features: vec![],
+            triplet: None,
+        }
+    }
+
+    #[test]
+    fn deps_module_mixed_sources_collapsed() {
+        let cfg = cfg_with_modules(
+            vec![
+                system_pkg("Threads"),
+                custom_pkg(
+                    "zlib",
+                    CustomDep {
+                        integration: CustomIntegration::AddSubdirectory,
+                        target: Some("zlibstatic".to_string()),
+                        ..Default::default()
+                    },
+                ),
+                vcpkg_pkg("fmt"),
+            ],
+            vec!["Threads", "zlib", "fmt"],
+            vec!["deps"],
+        );
+        let text = cmake(&cfg);
+        assert!(text.contains("# ---------- 依赖（见 cmake/deps.cmake）----------"));
+        assert!(text.contains("include(cmake/deps.cmake)"));
+        assert!(!text.contains("find_package(Threads"));
+        assert!(!text.contains("add_subdirectory(third_party/zlib"));
+        assert!(!text.contains("find_package(fmt CONFIG REQUIRED)"));
+        // deps.cmake 只在折叠区 include 一次（模块区不重复引入）
+        assert_eq!(text.matches("include(cmake/deps.cmake)").count(), 1);
+
+        let deps = file(&cfg, "cmake/deps.cmake");
+        assert!(deps.contains("# ---------- system ----------"));
+        assert!(deps.contains("find_package(Threads REQUIRED)"));
+        assert!(deps.contains("# ---------- custom ----------"));
+        assert!(deps.contains("add_subdirectory(third_party/zlib/.)"));
+        assert!(deps.contains("# ---------- vcpkg ----------"));
+        assert!(deps.contains("find_package(fmt CONFIG REQUIRED)"));
+    }
+
+    #[test]
+    fn deps_module_prebuilt_only_inactive() {
+        let cfg = cfg_with_modules(
+            vec![custom_pkg(
+                "sdl",
+                CustomDep {
+                    integration: CustomIntegration::Prebuilt,
+                    libs: vec!["SDL2".to_string()],
+                    ..Default::default()
+                },
+            )],
+            vec!["sdl"],
+            vec!["deps"],
+        );
+        let files = generate(&cfg, &PathBuf::from("/tmp/cmt-test-out")).unwrap();
+        assert!(!files.iter().any(|(p, _)| p.as_path() == Path::new("cmake/deps.cmake")));
+        let text = cmake(&cfg);
+        assert!(!text.contains("include(cmake/deps.cmake)"));
+    }
+
+    #[test]
+    fn deps_module_no_packages_inactive() {
+        let cfg = cfg_with_modules(vec![], vec![], vec!["deps"]);
+        let files = generate(&cfg, &PathBuf::from("/tmp/cmt-test-out")).unwrap();
+        assert!(!files.iter().any(|(p, _)| p.as_path() == Path::new("cmake/deps.cmake")));
+        let text = cmake(&cfg);
+        assert!(!text.contains("include(cmake/deps.cmake)"));
     }
 }
