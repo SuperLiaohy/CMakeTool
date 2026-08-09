@@ -135,8 +135,8 @@ fn render_cmakelists(cfg: &Config, use_deps_module: bool) -> String {
 
     if use_deps_module {
         s.push_str("# ---------- 依赖 ----------\n");
-        s.push_str("include(cmake/deps.cmake)\n");
-        s.push_str("cmt_setup_deps()\n\n");
+        s.push_str("# 每个 target 调用 cmt_setup_deps(<target>) 完成依赖配置\n");
+        s.push_str("include(cmake/deps.cmake)\n\n");
     } else {
         if cfg.packages.iter().any(is_system) {
             s.push_str("# ---------- 依赖 ----------\n");
@@ -275,26 +275,38 @@ fn render_target(t: &Target, cfg: &Config) -> String {
             t.defines.join(" ")
         ));
     }
-    let mut links: Vec<String> = Vec::new();
-    links.extend(t.link_libs.iter().cloned());
-    let mut custom_targets = custom_link_targets(cfg, t).into_iter();
-    for p in &t.link_packages {
-        if is_custom(cfg, p) {
-            if let Some(CustomIntegration::Prebuilt) = custom_dep(cfg, p).map(|d| d.integration) {
-                s.push_str(&prebuilt_lines(t, p, cfg));
-            } else if let Some(tgt) = custom_targets.next() {
-                links.push(tgt);
-            }
-        } else {
-            links.push(format!("{}::{}", p, link_name(cfg, p)));
+    if deps_module_active(cfg) {
+        if !t.link_libs.is_empty() {
+            s.push_str(&format!(
+                "target_link_libraries({} PRIVATE {})\n",
+                t.name,
+                t.link_libs.join(" ")
+            ));
         }
-    }
-    if !links.is_empty() {
-        s.push_str(&format!(
-            "target_link_libraries({} PRIVATE {})\n",
-            t.name,
-            links.join(" ")
-        ));
+        s.push_str(&format!("cmt_setup_deps({})\n", t.name));
+    } else {
+        let mut links: Vec<String> = Vec::new();
+        links.extend(t.link_libs.iter().cloned());
+        let mut custom_targets = custom_link_targets(cfg, t).into_iter();
+        for p in &t.link_packages {
+            if is_custom(cfg, p) {
+                if let Some(CustomIntegration::Prebuilt) = custom_dep(cfg, p).map(|d| d.integration)
+                {
+                    s.push_str(&prebuilt_lines(&t.name, p, cfg));
+                } else if let Some(tgt) = custom_targets.next() {
+                    links.push(tgt);
+                }
+            } else {
+                links.push(format!("{}::{}", p, link_name(cfg, p)));
+            }
+        }
+        if !links.is_empty() {
+            s.push_str(&format!(
+                "target_link_libraries({} PRIVATE {})\n",
+                t.name,
+                links.join(" ")
+            ));
+        }
     }
     if cfg.project.modules.iter().any(|m| m == "warnings") {
         s.push_str(&format!("cmt_enable_warnings({})\n", t.name));
@@ -377,8 +389,9 @@ pub(crate) fn custom_dep_block(pk: &Package, cfg: &Config) -> String {
     }
 }
 
-/// prebuilt 集成在 target 上输出的 include/lib/define 行。
-fn prebuilt_lines(t: &Target, pkg_name: &str, cfg: &Config) -> String {
+/// prebuilt 集成在 target 上输出的 include/lib/define 行（target 名可参数化，
+/// 供 render_target 传具体 target 名、modules.rs 传 ${target}）。
+pub(crate) fn prebuilt_lines(target_name: &str, pkg_name: &str, cfg: &Config) -> String {
     let Some(dep) = custom_dep(cfg, pkg_name) else {
         return String::new();
     };
@@ -390,25 +403,41 @@ fn prebuilt_lines(t: &Target, pkg_name: &str, cfg: &Config) -> String {
             format!("third_party/{pkg_name}/{inc}")
         };
         s.push_str(&format!(
-            "target_include_directories({} PRIVATE {path})\n",
-            t.name
+            "target_include_directories({target_name} PRIVATE {path})\n"
         ));
     }
     if !dep.libs.is_empty() {
         s.push_str(&format!(
-            "target_link_libraries({} PRIVATE {})\n",
-            t.name,
+            "target_link_libraries({target_name} PRIVATE {})\n",
             dep.libs.join(" ")
         ));
     }
     if !dep.defines.is_empty() {
         s.push_str(&format!(
-            "target_compile_definitions({} PRIVATE {})\n",
-            t.name,
+            "target_compile_definitions({target_name} PRIVATE {})\n",
             dep.defines.join(" ")
         ));
     }
     s
+}
+
+/// 所有声明依赖包的链接目标（非 prebuilt custom → target 或 name；system/vcpkg → name::link_name）。
+pub(crate) fn all_dep_links(cfg: &Config) -> Vec<String> {
+    let mut links = Vec::new();
+    for p in &cfg.packages {
+        if is_custom(cfg, &p.name) {
+            let Some(dep) = custom_dep(cfg, &p.name) else {
+                continue;
+            };
+            if dep.integration == CustomIntegration::Prebuilt {
+                continue;
+            }
+            links.push(dep.target.clone().unwrap_or_else(|| p.name.clone()));
+        } else {
+            links.push(format!("{}::{}", p.name, link_name(cfg, &p.name)));
+        }
+    }
+    links
 }
 
 pub(crate) fn find_package_line(pk: &Package) -> String {
@@ -1172,7 +1201,8 @@ mod tests {
         let text = cmake(&cfg);
         assert!(text.contains("# ---------- 依赖 ----------"));
         assert!(text.contains("include(cmake/deps.cmake)"));
-        assert!(text.contains("cmt_setup_deps()"));
+        assert!(!text.contains("cmt_setup_deps()"));
+        assert!(text.contains("cmt_setup_deps(demo)"));
         assert!(!text.contains("find_package(Threads"));
         assert!(!text.contains("add_subdirectory(third_party/zlib"));
         assert!(!text.contains("find_package(fmt CONFIG REQUIRED)"));
@@ -1180,16 +1210,70 @@ mod tests {
         assert_eq!(text.matches("include(cmake/deps.cmake)").count(), 1);
 
         let deps = file(&cfg, "cmake/deps.cmake");
-        assert!(deps.contains("function(cmt_setup_deps)"));
+        assert!(deps.contains("function(cmt_setup_deps target)"));
         assert!(deps.contains("endfunction()"));
-        assert!(deps.contains("# 用法: 在 CMakeLists.txt 中调用 cmt_setup_deps()"));
-        assert!(deps.contains("    # ---------- system ----------"));
-        assert!(deps.contains("    find_package(Threads REQUIRED)"));
-        assert!(deps.contains("    # ---------- custom ----------"));
-        assert!(deps.contains("    add_subdirectory(third_party/zlib/.)"));
-        assert!(deps.contains("    # ---------- vcpkg ----------"));
-        assert!(deps.contains("    find_package(fmt CONFIG REQUIRED)"));
+        assert!(deps.contains("if(NOT CMT_DEPS_GLOBALS_DONE)"));
+        assert!(deps.contains("set(CMT_DEPS_GLOBALS_DONE TRUE CACHE INTERNAL"));
+        assert!(deps.contains("        # ---------- system ----------"));
+        assert!(deps.contains("        find_package(Threads REQUIRED)"));
+        assert!(deps.contains("        # ---------- custom ----------"));
+        assert!(deps.contains("        add_subdirectory(third_party/zlib/.)"));
+        assert!(deps.contains("        # ---------- vcpkg ----------"));
+        assert!(deps.contains("        find_package(fmt CONFIG REQUIRED)"));
+        assert!(deps.contains("# ---------- target 依赖配置 ----------"));
+        assert!(deps.contains(
+            "target_link_libraries(${target} PRIVATE Threads::Threads zlibstatic fmt::fmt)"
+        ));
         assert!(deps.ends_with("endfunction()\n"));
+    }
+
+    #[test]
+    fn deps_module_prebuilt_target_config() {
+        let cfg = cfg_with_modules(
+            vec![
+                system_pkg("Threads"),
+                custom_pkg(
+                    "eigen",
+                    CustomDep {
+                        integration: CustomIntegration::Prebuilt,
+                        include_dir: Some("include".to_string()),
+                        ..Default::default()
+                    },
+                ),
+            ],
+            vec!["Threads", "eigen"],
+            vec!["deps"],
+        );
+        let text = cmake(&cfg);
+        assert!(text.contains("cmt_setup_deps(demo)"));
+        assert!(!text.contains("target_include_directories(demo PRIVATE third_party/eigen"));
+        assert!(!text.contains("third_party/eigen"));
+
+        let deps = file(&cfg, "cmake/deps.cmake");
+        assert!(deps.contains(
+            "target_include_directories(${target} PRIVATE third_party/eigen/include)"
+        ));
+        assert!(deps.contains("target_link_libraries(${target} PRIVATE Threads::Threads)"));
+    }
+
+    #[test]
+    fn deps_module_multi_target() {
+        let mut cfg = cfg_with_modules(vec![system_pkg("Threads")], vec!["Threads"], vec!["deps"]);
+        cfg.targets.push(Target {
+            name: "demo2".to_string(),
+            kind: TargetKind::Executable,
+            sources: vec!["src/other.cpp".to_string()],
+            headers: vec![],
+            includes: vec![],
+            defines: vec![],
+            link_libs: vec![],
+            link_packages: vec![],
+        });
+        let text = cmake(&cfg);
+        assert_eq!(text.matches("cmt_setup_deps(demo)").count(), 1);
+        assert_eq!(text.matches("cmt_setup_deps(demo2)").count(), 1);
+        let deps = file(&cfg, "cmake/deps.cmake");
+        assert_eq!(deps.matches("find_package(Threads REQUIRED)").count(), 1);
     }
 
     #[test]
