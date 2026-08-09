@@ -32,6 +32,17 @@ pub struct Project {
     pub modules: Vec<String>,
     #[serde(default)]
     pub packaging: bool,
+    #[serde(default)]
+    pub build_type: BuildType,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+#[clap(rename_all = "lowercase")]
+pub enum BuildType {
+    #[default]
+    Release,
+    Debug,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize, clap::ValueEnum)]

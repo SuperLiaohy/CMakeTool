@@ -3,7 +3,8 @@ use dialoguer::{Confirm, Input, MultiSelect, Select};
 use std::path::Path;
 
 use crate::config::{
-    Config, CustomDep, Package, PkgSource, Project, Target, TargetKind, TestSpec, Toolchain,
+    BuildType, Config, CustomDep, Package, PkgSource, Project, Target, TargetKind, TestSpec,
+    Toolchain,
 };
 
 pub fn run(name_hint: Option<&str>, output: &Path, reset: bool) -> Result<()> {
@@ -62,6 +63,22 @@ pub fn run(name_hint: Option<&str>, output: &Path, reset: bool) -> Result<()> {
         .items(&std_choices)
         .interact()?;
     let std = (std_idx != 0).then(|| std_choices[std_idx].to_string());
+
+    let bt_choices = ["Release", "Debug"];
+    let bt_default = match ex.map(|c| c.project.build_type) {
+        Some(BuildType::Debug) => 1,
+        _ => 0,
+    };
+    let bt_idx = Select::new()
+        .with_prompt("首选构建类型")
+        .default(bt_default)
+        .items(&bt_choices)
+        .interact()?;
+    let build_type = if bt_idx == 1 {
+        BuildType::Debug
+    } else {
+        BuildType::Release
+    };
 
     let type_choices = ["executable", "static", "shared"];
     let existing_kind = ex.and_then(|c| c.targets.first()).map(|t| t.kind);
@@ -315,6 +332,7 @@ pub fn run(name_hint: Option<&str>, output: &Path, reset: bool) -> Result<()> {
             std,
             modules,
             packaging,
+            build_type,
         },
         targets: vec![target],
         packages,

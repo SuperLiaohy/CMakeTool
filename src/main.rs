@@ -9,7 +9,7 @@ use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 
 use crate::config::{
-    Config, Package, PkgSource, Project, Target, TargetKind, TestSpec, Toolchain,
+    BuildType, Config, Package, PkgSource, Project, Target, TargetKind, TestSpec, Toolchain,
 };
 
 #[derive(Parser)]
@@ -79,6 +79,9 @@ enum Command {
         /// 交叉编译工具链前缀（如 arm-none-eabi），自动附加 toolchain 模块
         #[arg(long)]
         toolchain: Option<String>,
+        /// 首选构建类型（决定 CMakePresets default preset 的 inherits）
+        #[arg(long, value_enum, default_value_t = BuildType::Release)]
+        build_type: BuildType,
         /// 输出目录
         #[arg(short, long, default_value = ".")]
         output: PathBuf,
@@ -104,6 +107,7 @@ struct NewArgs {
     packaging: bool,
     modules: Vec<String>,
     toolchain: Option<String>,
+    build_type: BuildType,
 }
 
 fn main() -> Result<()> {
@@ -137,6 +141,7 @@ fn main() -> Result<()> {
             packaging,
             module,
             toolchain,
+            build_type,
             output,
         } => {
             let cfg = manual_config(NewArgs {
@@ -152,6 +157,7 @@ fn main() -> Result<()> {
                 packaging,
                 modules: module,
                 toolchain,
+                build_type,
             });
             generate::run(&cfg, &output)
         }
@@ -211,6 +217,7 @@ fn manual_config(a: NewArgs) -> Config {
             std: a.std,
             modules,
             packaging: a.packaging,
+            build_type: a.build_type,
         },
         targets: vec![target],
         packages: a
