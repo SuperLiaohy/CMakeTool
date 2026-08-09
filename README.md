@@ -1,6 +1,7 @@
 # cmaketool
 
-CMake 文件生成器：根据声明式配置生成 CMakeLists.txt、.cmake 模块和项目骨架。
+CMake 文件生成器：根据声明式配置生成 CMakeLists.txt、.cmake 模块和项目骨架，
+支持 system / custom / vcpkg 三类依赖来源。
 
 ## 三种模式
 
@@ -23,6 +24,8 @@ cmaketool new -n demo --std c++17 -t executable \
 
 ```bash
 cmaketool list-modules   # 查看可用 cmake 模块
+cmaketool list-custom    # 列出中心仓库 custom 包
+cmaketool validate       # 校验中心仓库 custom 规则
 ```
 
 ## .cmaketool 持久化
@@ -91,6 +94,193 @@ link_targets = ["demo_core"]
 
 配置里列出的源文件如果不存在，会自动生成占位文件（可执行 main / 库函数 / 测试骨架）。
 
+`[[packages]]` 默认是 system 来源（find_package），也可声明为 custom 或
+vcpkg，写法见下节「依赖管理」。
+
+## 依赖管理
+
+项目依赖支持三种来源。`cmaketool init` 的「依赖类别」步骤可以反复进入、
+自由组合；`.cmaketool/project.toml` 中每个包用 `source` 字段区分来源。
+
+| 来源 | `source` | 获取方式 | 集成方式 |
+| ---- | -------- | -------- | -------- |
+| system | `system` | find_package 查找系统已安装的库 | `find_package(...)`，target 链接 `<name>::<name>` |
+| custom | `custom` | 中心仓库规则 + 本地源码/产物 | `add_subdirectory` / `prebuilt` / `fetchcontent` |
+| vcpkg | `vcpkg` | vcpkg 包管理器（manifest 模式） | 生成 `vcpkg.json` + `CMakePresets.json` |
+
+三类来源可以混用：system 包走 find_package，custom 包拷入 `third_party/`
+后按规则集成，vcpkg 包声明在 manifest 里、经 vcpkg 工具链安装后按
+`<port>::<port>` 链接。
+
+### custom：规则化手动库
+
+custom 依赖来自中心仓库。仓库根目录默认是
+`~/.local/share/cmaketool/local`（即 `dirs::data_dir()/cmaketool/local`），
+可用环境变量 `CMAKETOOL_LOCAL` 覆盖。每个包占一个子目录：
+
+```
+<root>/custom/<pkg>/
+├── cmaketool.toml   # 规则文件（name 应与目录名一致）
+└── src/             # 源码或预编译产物
+```
+
+`cmaketool init` 选中 custom 包后，把 `src/` 递归复制到项目的
+`third_party/<pkg>/`，并顺带复制 `cmaketool.toml` 用于溯源。目标目录已存在
+时直接跳过，不覆盖（幂等）。规则 name 与目录名不一致时只提示、不报错。
+
+配套命令：
+
+- `cmaketool list-custom`：列出中心仓库所有 custom 包（名称、版本、集成方式、描述）
+- `cmaketool validate`：校验全部规则，逐包打印 `✓` / `✗`，检查解析、`src/`
+  存在性、prebuilt 的 include_dir/lib_dir 路径、fetchcontent 的 url 是否非空；
+  任一包失败则非零退出
+
+#### 规则文件格式（cmaketool.toml）
+
+| 字段 | 必需 | 说明 |
+| ---- | ---- | ---- |
+| `name` | 是 | 包名，应与目录名一致 |
+| `integration` | 是 | 集成方式：`add_subdirectory` / `prebuilt` / `fetchcontent` |
+| `description` | 否 | 描述，`list-custom` 和 init 选择界面中展示 |
+| `version` | 否 | 版本号；fetchcontent 时作为 `GIT_TAG`，未声明则用 `main` |
+| `target` | 否 | 要链接的 CMake target，缺省为包名 |
+| `subdir` | 否 | `add_subdirectory` 的相对路径（相对 `third_party/<pkg>/`），缺省 `"."` |
+| `include_dir` | 否 | prebuilt 的 include 目录（相对 `src/`），生成 `target_include_directories` |
+| `lib_dir` | 否 | prebuilt 的库目录（相对 `src/`），`validate` 校验存在性；当前版本未在生成的 CMake 中使用 |
+| `libs` | 否 | prebuilt 要链接的库名列表 |
+| `defines` | 否 | prebuilt 要注入的编译宏列表 |
+| `url` | 是（fetchcontent） | 远程 git 仓库地址 |
+| `url_sha256` | 否 | 远程产物校验值，当前版本仅记录、未校验 |
+| `min_cmake` | 否 | 最低 CMake 版本要求，当前版本预留、未使用 |
+
+`integration` 解析不区分大小写，`_` 和 `-` 也可省略，`addsubdirectory`、
+`add-subdirectory` 均等价于 `add_subdirectory`。
+
+#### add_subdirectory
+
+源码自带 CMakeLists.txt，拷入 `third_party/<pkg>/` 后直接
+`add_subdirectory` 并链接规则声明的 target：
+
+```toml
+name = "zlib"
+integration = "add_subdirectory"
+description = "zlib 源码（自带 CMakeLists.txt）"
+target = "zlibstatic"
+subdir = "."          # 可省略，默认 "."
+```
+
+生成的 CMake：
+
+```cmake
+add_subdirectory(third_party/zlib/.)
+target_link_libraries(demo PRIVATE zlibstatic)
+```
+
+#### prebuilt
+
+`src/` 里放预编译产物（头文件、库文件），按 include/lib/define 描述集成：
+
+```toml
+name = "sdl"
+integration = "prebuilt"
+include_dir = "include"            # 对应 src/include
+libs = ["SDL2", "SDL2main"]
+defines = ["SDL_MAIN_HANDLED"]
+```
+
+生成的 CMake 挂在链接它的 target 上：
+
+```cmake
+target_include_directories(demo PRIVATE third_party/sdl/include)
+target_link_libraries(demo PRIVATE SDL2 SDL2main)
+target_compile_definitions(demo PRIVATE SDL_MAIN_HANDLED)
+```
+
+#### fetchcontent
+
+远程拉取，不需要本地 `src/` 目录，`validate` 也只要求 url 非空：
+
+```toml
+name = "fmt"
+integration = "fetchcontent"
+url = "https://github.com/fmtlib/fmt"
+version = "10.2.1"                 # 未声明时 GIT_TAG 用 "main"
+target = "fmt"
+```
+
+生成的 CMake：
+
+```cmake
+include(FetchContent)
+FetchContent_Declare(fmt GIT_REPOSITORY https://github.com/fmtlib/fmt GIT_TAG "10.2.1")
+FetchContent_MakeAvailable(fmt)
+target_link_libraries(demo PRIVATE fmt)
+```
+
+### vcpkg：包管理器
+
+`cmaketool init` 选择「vcpkg 包管理器」类别后，按以下顺序定位 vcpkg：
+
+1. 环境变量 `VCPKG_ROOT`
+2. `~/vcpkg`、`~/.vcpkg`（存在即用）
+
+然后扫描 `<root>/ports/*/` 目录名列出可选端口（无 vcpkg 或 ports 为空时提示
+后跳过）。选中后生成 `vcpkg.json`（manifest 模式）和 `CMakePresets.json`，
+`init` 与 `generate` 都会输出这两个文件；CMakeLists.txt 里只留 vcpkg 依赖的
+说明注释。
+
+生成的 `vcpkg.json`：
+
+```json
+{
+  "name": "demo",
+  "version": "0.1.0",
+  "dependencies": [
+    { "name": "fmt" },
+    { "name": "sdl2", "features": ["x11"] }
+  ]
+}
+```
+
+`CMakePresets.json` 的 default preset 直接启用 vcpkg 工具链，配置命令简化为：
+
+```bash
+cmake --preset default
+cmake --build build
+```
+
+```json
+"cacheVariables": {
+  "CMAKE_TOOLCHAIN_FILE": "${env.VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake"
+}
+```
+
+manifest 只负责声明与安装，`fmt::fmt` 这类目标还需要在 CMakeLists.txt 里自行
+调用对应的 `find_package(fmt CONFIG REQUIRED)` 才可用。
+
+若项目同时配了交叉编译工具链（`[toolchain]` 节或 `--toolchain`），预设会追加
+`VCPKG_CHAINLOAD_TOOLCHAIN_FILE` 指向 `cmake/toolchain.cmake`，让 vcpkg 工具链
+加载自定义工具链；vcpkg 包声明了 `triplet` 时还会写入 `VCPKG_TARGET_TRIPLET`：
+
+```json
+"cacheVariables": {
+  "CMAKE_TOOLCHAIN_FILE": "${env.VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+  "VCPKG_CHAINLOAD_TOOLCHAIN_FILE": "${sourceDir}/cmake/toolchain.cmake",
+  "VCPKG_TARGET_TRIPLET": "arm64-linux"
+}
+```
+
+配置文件中 vcpkg 包的写法：
+
+```toml
+[[packages]]
+name = "fmt"            # 链接名，生成 fmt::fmt
+source = "vcpkg"
+port = "fmt"            # vcpkg 端口名，缺省用 name
+features = ["unicode"]  # 端口 features
+triplet = "arm64-linux" # 交叉编译时的目标 triplet
+```
+
 ## 可用模块
 
 | 模块名 | 生成文件 | 说明 |
@@ -108,6 +298,8 @@ link_targets = ["demo_core"]
 
 - 项目骨架（可执行 / 静态库 / 动态库 target）
 - find_package 依赖（支持 COMPONENTS、REQUIRED、自定义链接名）
+- custom 手动库（add_subdirectory / prebuilt / fetchcontent 三种集成，自动复制到 third_party/）
+- vcpkg 包管理（vcpkg.json manifest + CMakePresets.json，交叉编译时自动追加 chainload 与 triplet）
 - 自定义 .cmake 模块（含交叉编译工具链）
 - CTest 测试注册（enable_testing / add_test）
 - CPack 打包配置（install 规则 + CPACK 变量）
