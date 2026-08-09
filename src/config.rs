@@ -1,0 +1,176 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Config {
+    pub project: Project,
+    #[serde(default)]
+    pub targets: Vec<Target>,
+    #[serde(default)]
+    pub packages: Vec<Package>,
+    #[serde(default)]
+    pub tests: Vec<TestSpec>,
+    #[serde(default)]
+    pub toolchain: Option<Toolchain>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Project {
+    pub name: String,
+    #[serde(default = "d_version")]
+    pub version: String,
+    #[serde(default = "d_minimum")]
+    pub cmake_minimum_required: String,
+    #[serde(default = "d_langs")]
+    pub languages: Vec<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub std: Option<String>,
+    #[serde(default)]
+    pub modules: Vec<String>,
+    #[serde(default)]
+    pub packaging: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+#[clap(rename_all = "lowercase")]
+pub enum TargetKind {
+    #[default]
+    Executable,
+    Static,
+    Shared,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Target {
+    pub name: String,
+    #[serde(rename = "type", default)]
+    pub kind: TargetKind,
+    #[serde(default)]
+    pub sources: Vec<String>,
+    #[serde(default)]
+    pub headers: Vec<String>,
+    #[serde(default)]
+    pub includes: Vec<String>,
+    #[serde(default)]
+    pub defines: Vec<String>,
+    #[serde(default)]
+    pub link_libs: Vec<String>,
+    #[serde(default)]
+    pub link_packages: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Package {
+    pub name: String,
+    #[serde(default)]
+    pub components: Vec<String>,
+    #[serde(default)]
+    pub link_name: Option<String>,
+    #[serde(default = "d_true")]
+    pub required: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TestSpec {
+    pub name: String,
+    #[serde(default)]
+    pub sources: Vec<String>,
+    #[serde(default)]
+    pub link_targets: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Toolchain {
+    #[serde(default = "d_tc_name")]
+    pub name: String,
+    #[serde(default = "d_tc_system")]
+    pub system_name: String,
+    #[serde(default)]
+    pub system_processor: Option<String>,
+    #[serde(default)]
+    pub c_compiler: Option<String>,
+    #[serde(default)]
+    pub cxx_compiler: Option<String>,
+    #[serde(default)]
+    pub sysroot: Option<String>,
+    #[serde(default)]
+    pub c_flags: Vec<String>,
+    #[serde(default)]
+    pub cxx_flags: Vec<String>,
+    #[serde(default)]
+    pub linker_flags: Vec<String>,
+}
+
+fn d_version() -> String {
+    "0.1.0".to_string()
+}
+
+fn d_minimum() -> String {
+    "3.20".to_string()
+}
+
+fn d_langs() -> Vec<String> {
+    vec!["CXX".to_string()]
+}
+
+fn d_true() -> bool {
+    true
+}
+
+impl Default for Toolchain {
+    fn default() -> Self {
+        Self {
+            name: d_tc_name(),
+            system_name: d_tc_system(),
+            system_processor: None,
+            c_compiler: None,
+            cxx_compiler: None,
+            sysroot: None,
+            c_flags: vec![],
+            cxx_flags: vec![],
+            linker_flags: vec![],
+        }
+    }
+}
+
+fn d_tc_name() -> String {
+    "arm-none-eabi".to_string()
+}
+
+fn d_tc_system() -> String {
+    "Generic".to_string()
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("读取配置文件失败: {}", path.display()))?;
+        let mut cfg: Config = toml::from_str(&text)
+            .with_context(|| format!("解析配置文件失败: {}", path.display()))?;
+        cfg.normalize();
+        Ok(cfg)
+    }
+
+    pub fn normalize(&mut self) {
+        for t in &mut self.targets {
+            if t.sources.is_empty() {
+                t.sources = vec![
+                    match t.kind {
+                        TargetKind::Executable => "src/main.cpp",
+                        _ => "src/lib.cpp",
+                    }
+                    .to_string(),
+                ];
+            }
+        }
+        for t in &mut self.tests {
+            if t.sources.is_empty() {
+                t.sources = vec![format!("tests/{}.cpp", t.name)];
+            }
+        }
+    }
+}
