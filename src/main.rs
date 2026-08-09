@@ -7,7 +7,9 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 
-use crate::config::{Config, Package, Project, Target, TargetKind, TestSpec, Toolchain};
+use crate::config::{
+    Config, Package, PkgSource, Project, Target, TargetKind, TestSpec, Toolchain,
+};
 
 #[derive(Parser)]
 #[command(name = "cmaketool", version, about = "CMake 文件生成器")]
@@ -212,6 +214,11 @@ fn manual_config(a: NewArgs) -> Config {
                 components: vec![],
                 link_name: None,
                 required: true,
+                source: PkgSource::System,
+                custom: None,
+                port: None,
+                features: vec![],
+                triplet: None,
             })
             .collect(),
         tests: if a.tests {

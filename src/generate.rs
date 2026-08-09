@@ -1,7 +1,11 @@
 use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
 
-use crate::config::{Config, Package, Target, TargetKind, Toolchain};
+use crate::config::{Config, Package, PkgSource, Target, TargetKind, Toolchain};
+
+pub(crate) fn is_system(pk: &Package) -> bool {
+    pk.source == PkgSource::System
+}
 
 pub type GeneratedFiles = Vec<(PathBuf, String)>;
 
@@ -26,7 +30,7 @@ pub fn generate(cfg: &Config, output: &Path) -> Result<GeneratedFiles> {
     let mut files: GeneratedFiles = Vec::new();
 
     let use_deps_module =
-        cfg.project.modules.iter().any(|m| m == "deps") && !cfg.packages.is_empty();
+        cfg.project.modules.iter().any(|m| m == "deps") && cfg.packages.iter().any(is_system);
     files.push((
         PathBuf::from("CMakeLists.txt"),
         render_cmakelists(cfg, use_deps_module),
@@ -105,12 +109,12 @@ fn render_cmakelists(cfg: &Config, use_deps_module: bool) -> String {
         ));
     }
 
-    if !cfg.packages.is_empty() {
+    if cfg.packages.iter().any(is_system) {
         s.push_str("# ---------- 依赖 ----------\n");
         if use_deps_module {
             s.push_str("include(cmake/deps.cmake)\n\n");
         } else {
-            for pk in &cfg.packages {
+            for pk in cfg.packages.iter().filter(|p| is_system(p)) {
                 s.push_str(&find_package_line(pk));
             }
             s.push('\n');

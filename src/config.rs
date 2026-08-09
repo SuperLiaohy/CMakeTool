@@ -63,6 +63,51 @@ pub struct Target {
     pub link_packages: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PkgSource {
+    #[default]
+    System,
+    Custom,
+    Vcpkg,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CustomIntegration {
+    #[default]
+    AddSubdirectory,
+    Prebuilt,
+    FetchContent,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct CustomDep {
+    #[serde(default)]
+    pub integration: CustomIntegration,
+    /// 要链接的 CMake target
+    #[serde(default)]
+    pub target: Option<String>,
+    /// add_subdirectory 相对路径，默认 "."
+    #[serde(default)]
+    pub subdir: Option<String>,
+    #[serde(default)]
+    pub include_dir: Option<String>,
+    #[serde(default)]
+    pub lib_dir: Option<String>,
+    #[serde(default)]
+    pub libs: Vec<String>,
+    #[serde(default)]
+    pub defines: Vec<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub url_sha256: Option<String>,
+    /// 溯源用
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Package {
     pub name: String,
@@ -72,6 +117,18 @@ pub struct Package {
     pub link_name: Option<String>,
     #[serde(default = "d_true")]
     pub required: bool,
+    #[serde(default)]
+    pub source: PkgSource,
+    #[serde(default)]
+    pub custom: Option<CustomDep>,
+    /// vcpkg 端口名
+    #[serde(default)]
+    pub port: Option<String>,
+    /// vcpkg features
+    #[serde(default)]
+    pub features: Vec<String>,
+    #[serde(default)]
+    pub triplet: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

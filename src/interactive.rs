@@ -2,7 +2,9 @@ use anyhow::{Context, Result};
 use dialoguer::{Confirm, Input, MultiSelect, Select};
 use std::path::Path;
 
-use crate::config::{Config, Package, Project, Target, TargetKind, TestSpec, Toolchain};
+use crate::config::{
+    Config, Package, PkgSource, Project, Target, TargetKind, TestSpec, Toolchain,
+};
 
 pub fn run(name_hint: Option<&str>, output: &Path, reset: bool) -> Result<()> {
     let existing = if reset { None } else { load_existing(output)? };
@@ -268,5 +270,10 @@ fn existing_package(ex: Option<&Config>, name: &str) -> Package {
             components: vec![],
             link_name: None,
             required: true,
+            source: PkgSource::System,
+            custom: None,
+            port: None,
+            features: vec![],
+            triplet: None,
         })
 }
