@@ -176,7 +176,8 @@ pub fn run(name_hint: Option<&str>, output: &Path) -> Result<()> {
 
 /// 依赖类别选择循环（custom / vcpkg / system），返回用户选中的 packages。
 /// 供 init 与 deps 子命令复用；deps 子命令下只添加不预选。
-/// 树形导航：类别层（← 返回=完成）→ 包列表（Space 勾选，→ 进入包配置，← 返回，Enter 确认）。
+/// 树形导航：类别层选择“完成”后结束（← 无动作）→ 包列表
+/// （Space 勾选，→ 进入包配置，← 返回，Enter 确认）。
 pub(crate) fn select_packages(output: &Path) -> Result<Vec<Package>> {
     let mut packages: Vec<Package> = Vec::new();
     let cat_labels: Vec<String> = [
@@ -188,14 +189,17 @@ pub(crate) fn select_packages(output: &Path) -> Result<Vec<Package>> {
     .iter()
     .map(|s| s.to_string())
     .collect();
-    while let Some(cat) = crate::ui::select_one("依赖类别", &cat_labels, 0)? {
+    let mut cat_cur = 0usize;
+    while let Some(cat) = crate::ui::select_one("依赖类别", &cat_labels, cat_cur)? {
+        cat_cur = cat;
         match cat {
-            0 => select_custom_packages(output, &mut packages)?,
+            0 => select_custom_packages(&mut packages)?,
             1 => select_vcpkg_packages(&mut packages)?,
             2 => select_system_packages(&mut packages)?,
             _ => break, // 完成
         }
     }
+    copy_selected_custom_packages(output, &packages)?;
     Ok(packages)
 }
 
@@ -206,8 +210,42 @@ fn rule_label(name: &str, description: Option<&String>) -> String {
     }
 }
 
-/// custom 包层：Space 勾选，→ 查看规则摘要，Enter 确认复制+添加，← 返回。
-fn select_custom_packages(output: &Path, packages: &mut Vec<Package>) -> Result<()> {
+fn replace_source_packages(
+    packages: &mut Vec<Package>,
+    source: PkgSource,
+    selected: impl IntoIterator<Item = Package>,
+) {
+    packages.retain(|p| p.source != source);
+    packages.extend(selected);
+}
+
+fn copy_selected_custom_packages(output: &Path, packages: &[Package]) -> Result<()> {
+    let selected: Vec<&Package> = packages
+        .iter()
+        .filter(|p| p.source == PkgSource::Custom)
+        .collect();
+    if selected.is_empty() {
+        return Ok(());
+    }
+    let rules = crate::repo::discover()?;
+    for package in selected {
+        if let Some((dir, rule)) = rules.iter().find(|(_, rule)| rule.name == package.name) {
+            crate::repo::copy_into_project(rule, dir, output)?;
+        }
+    }
+    Ok(())
+}
+
+fn confirm_save_before_back() -> Result<bool> {
+    Confirm::new()
+        .with_prompt("当前选择有变化，是否保存后返回？")
+        .default(true)
+        .interact()
+        .map_err(Into::into)
+}
+
+/// custom 包层：Space 勾选，→ 查看规则摘要，Enter 确认选择，← 返回。
+fn select_custom_packages(packages: &mut Vec<Package>) -> Result<()> {
     let rules = crate::repo::discover()?;
     if rules.is_empty() {
         println!("中心仓库中没有 custom 包，可用环境变量 CMAKETOOL_REPOSITORIES 指定仓库位置");
@@ -217,11 +255,24 @@ fn select_custom_packages(output: &Path, packages: &mut Vec<Package>) -> Result<
         .iter()
         .map(|(_, r)| rule_label(&r.name, r.description.as_ref()))
         .collect();
-    let mut states = vec![false; rules.len()];
+    let mut states: Vec<bool> = rules
+        .iter()
+        .map(|(_, rule)| {
+            packages
+                .iter()
+                .any(|p| p.source == PkgSource::Custom && p.name == rule.name)
+        })
+        .collect();
+    let initial_states = states.clone();
     let mut cur = 0usize;
     loop {
         match crate::ui::multi_select("选择 custom 包", &items, &mut states, &mut cur)? {
-            crate::ui::ListAction::Back => return Ok(()),
+            crate::ui::ListAction::Cancel => return Ok(()),
+            crate::ui::ListAction::Back => {
+                if states == initial_states || !confirm_save_before_back()? {
+                    return Ok(());
+                }
+            }
             crate::ui::ListAction::Configure(i) => {
                 let rule = &rules[i].1;
                 let info = vec![
@@ -236,21 +287,18 @@ fn select_custom_packages(output: &Path, packages: &mut Vec<Package>) -> Result<
                     format!("版本: {}", rule.version.as_deref().unwrap_or("?")),
                 ];
                 crate::ui::info_screen(&rule.name, &info)?;
+                continue;
             }
-            crate::ui::ListAction::Confirm => {
-                for (i, on) in states.iter().enumerate() {
-                    if !on {
-                        continue;
-                    }
-                    let (dir, rule) = &rules[i];
-                    if !packages.iter().any(|p| p.name == rule.name) {
-                        crate::repo::copy_into_project(rule, dir, output)?;
-                        packages.push(package_from_rule(rule));
-                    }
-                }
-                return Ok(());
-            }
+            crate::ui::ListAction::Confirm => {}
         }
+        let selected = rules
+            .iter()
+            .zip(&states)
+            .filter(|(_, on)| **on)
+            .map(|((_, rule), _)| package_from_rule(rule))
+            .collect::<Vec<_>>();
+        replace_source_packages(packages, PkgSource::Custom, selected);
+        return Ok(());
     }
 }
 
@@ -265,25 +313,51 @@ fn select_vcpkg_packages(packages: &mut Vec<Package>) -> Result<()> {
         .iter()
         .map(|(_, r)| rule_label(&r.name, r.description.as_ref()))
         .collect();
-    let mut states = vec![false; rules.len()];
+    let mut configs: Vec<Option<Package>> = rules
+        .iter()
+        .map(|(_, rule)| {
+            packages
+                .iter()
+                .find(|p| p.source == PkgSource::Vcpkg && p.name == rule.name)
+                .cloned()
+        })
+        .collect();
+    let mut states: Vec<bool> = configs.iter().map(Option::is_some).collect();
+    let initial_states = states.clone();
+    let mut config_changed = false;
     let mut cur = 0usize;
-    let mut configs: Vec<Option<Package>> = (0..rules.len()).map(|_| None).collect();
     loop {
         match crate::ui::multi_select("选择 vcpkg 包", &items, &mut states, &mut cur)? {
-            crate::ui::ListAction::Back => return Ok(()),
+            crate::ui::ListAction::Cancel => return Ok(()),
+            crate::ui::ListAction::Back => {
+                let changed = states != initial_states || config_changed;
+                if !changed || !confirm_save_before_back()? {
+                    return Ok(());
+                }
+            }
             crate::ui::ListAction::Configure(i) => {
                 let rule = &rules[i].1;
-                let mut pkg = package_from_vcpkg_rule(rule);
+                let configured = configs[i].is_some();
+                let mut pkg = configs[i]
+                    .clone()
+                    .unwrap_or_else(|| package_from_vcpkg_rule(rule));
                 pkg.required = Confirm::new()
                     .with_prompt(format!(
                         "find_package({}) 找不到时直接报错（REQUIRED）？",
                         rule.name
                     ))
-                    .default(true)
+                    .default(pkg.required)
                     .interact()?;
                 if !rule.features.is_empty() {
                     let feat_items: Vec<String> = rule.features.clone();
-                    let mut fstates = vec![true; feat_items.len()];
+                    let mut fstates: Vec<bool> = if configured {
+                        feat_items
+                            .iter()
+                            .map(|feature| pkg.features.contains(feature))
+                            .collect()
+                    } else {
+                        vec![true; feat_items.len()]
+                    };
                     let mut fcur = 0usize;
                     loop {
                         match crate::ui::multi_select(
@@ -302,34 +376,31 @@ fn select_vcpkg_packages(packages: &mut Vec<Package>) -> Result<()> {
                                 break;
                             }
                             crate::ui::ListAction::Back => break, // 保留规则默认全部 features
+                            crate::ui::ListAction::Cancel => break,
                             crate::ui::ListAction::Configure(_) => {}
                         }
                     }
                 }
                 configs[i] = Some(pkg);
                 states[i] = true;
+                config_changed = true;
+                continue;
             }
-            crate::ui::ListAction::Confirm => {
-                for (i, on) in states.iter().enumerate() {
-                    if !on {
-                        continue;
-                    }
-                    let rule = &rules[i].1;
-                    if packages
-                        .iter()
-                        .any(|p| p.source == PkgSource::Vcpkg && p.name == rule.name)
-                    {
-                        continue;
-                    }
-                    packages.push(
-                        configs[i]
-                            .take()
-                            .unwrap_or_else(|| package_from_vcpkg_rule(rule)),
-                    );
-                }
-                return Ok(());
-            }
+            crate::ui::ListAction::Confirm => {}
         }
+        let selected = rules
+            .iter()
+            .zip(&states)
+            .enumerate()
+            .filter(|(_, (_, on))| **on)
+            .map(|(i, ((_, rule), _))| {
+                configs[i]
+                    .clone()
+                    .unwrap_or_else(|| package_from_vcpkg_rule(rule))
+            })
+            .collect::<Vec<_>>();
+        replace_source_packages(packages, PkgSource::Vcpkg, selected);
+        return Ok(());
     }
 }
 
@@ -344,52 +415,76 @@ fn select_system_packages(packages: &mut Vec<Package>) -> Result<()> {
         .iter()
         .map(|(_, r)| rule_label(&r.name, r.description.as_ref()))
         .collect();
-    let mut states = vec![false; rules.len()];
+    let mut configs: Vec<Option<Package>> = rules
+        .iter()
+        .map(|(_, rule)| {
+            packages
+                .iter()
+                .find(|p| p.source == PkgSource::System && p.name == rule.name)
+                .cloned()
+        })
+        .collect();
+    let mut states: Vec<bool> = configs.iter().map(Option::is_some).collect();
+    let initial_states = states.clone();
+    let mut config_changed = false;
     let mut cur = 0usize;
-    let mut configs: Vec<Option<Package>> = (0..rules.len()).map(|_| None).collect();
     loop {
         match crate::ui::multi_select("选择 system 包", &items, &mut states, &mut cur)? {
-            crate::ui::ListAction::Back => return Ok(()),
-            crate::ui::ListAction::Configure(i) => {
-                configs[i] = Some(configure_system_package(&rules[i].1)?);
-                states[i] = true;
-            }
-            crate::ui::ListAction::Confirm => {
-                for (i, on) in states.iter().enumerate() {
-                    if !on {
-                        continue;
-                    }
-                    let rule = &rules[i].1;
-                    if packages.iter().any(|p| p.name == rule.name) {
-                        continue;
-                    }
-                    packages.push(
-                        configs[i]
-                            .take()
-                            .unwrap_or_else(|| package_from_system_rule(rule)),
-                    );
+            crate::ui::ListAction::Cancel => return Ok(()),
+            crate::ui::ListAction::Back => {
+                let changed = states != initial_states || config_changed;
+                if !changed || !confirm_save_before_back()? {
+                    return Ok(());
                 }
-                return Ok(());
             }
+            crate::ui::ListAction::Configure(i) => {
+                let current = configs[i].clone();
+                configs[i] = Some(configure_system_package(&rules[i].1, current.as_ref())?);
+                states[i] = true;
+                config_changed = true;
+                continue;
+            }
+            crate::ui::ListAction::Confirm => {}
         }
+        let selected = rules
+            .iter()
+            .zip(&states)
+            .enumerate()
+            .filter(|(_, (_, on))| **on)
+            .map(|(i, ((_, rule), _))| {
+                configs[i]
+                    .clone()
+                    .unwrap_or_else(|| package_from_system_rule(rule))
+            })
+            .collect::<Vec<_>>();
+        replace_source_packages(packages, PkgSource::System, selected);
+        return Ok(());
     }
 }
 
 /// system 包的配置（→ 进入）：REQUIRED、最低版本、映射表声明的宏。
-fn configure_system_package(rule: &crate::repo::SystemRule) -> Result<Package> {
-    let mut pkg = package_from_system_rule(rule);
+fn configure_system_package(
+    rule: &crate::repo::SystemRule,
+    current: Option<&Package>,
+) -> Result<Package> {
+    let mut pkg = current
+        .cloned()
+        .unwrap_or_else(|| package_from_system_rule(rule));
     pkg.required = Confirm::new()
         .with_prompt(format!(
             "find_package({}) 找不到时直接报错（REQUIRED）？",
             rule.name
         ))
-        .default(true)
+        .default(pkg.required)
         .interact()?;
     if let Some(hint) = rule.version_hint.as_deref().filter(|h| !h.is_empty()) {
-        let v: String = Input::new()
+        let mut input = Input::new()
             .with_prompt(format!("{} 最低版本（回车跳过，如 {}）", rule.name, hint))
-            .allow_empty(true)
-            .interact_text()?;
+            .allow_empty(true);
+        if let Some(version) = pkg.version.clone() {
+            input = input.default(version);
+        }
+        let v: String = input.interact_text()?;
         let v = v.trim().to_string();
         if !v.is_empty() {
             pkg.version = Some(v);
@@ -404,7 +499,7 @@ fn configure_system_package(rule: &crate::repo::SystemRule) -> Result<Package> {
                 };
                 let yes = Confirm::new()
                     .with_prompt(prompt)
-                    .default(spec.default)
+                    .default(pkg.defines.iter().any(|d| d == &spec.name))
                     .interact()?;
                 if yes {
                     if !pkg.defines.iter().any(|d| d == &spec.name) {
@@ -421,10 +516,15 @@ fn configure_system_package(rule: &crate::repo::SystemRule) -> Result<Package> {
                     }
                     _ => format!("宏 {} 的值（回车跳过）", spec.name),
                 };
-                let v: String = Input::new()
-                    .with_prompt(prompt)
-                    .allow_empty(true)
-                    .interact_text()?;
+                let mut input = Input::new().with_prompt(prompt).allow_empty(true);
+                if let Some(value) = pkg
+                    .defines
+                    .iter()
+                    .find_map(|d| d.strip_prefix(&format!("{}=", spec.name)))
+                {
+                    input = input.default(value.to_string());
+                }
+                let v: String = input.interact_text()?;
                 let v = v.trim().to_string();
                 pkg.defines
                     .retain(|d| !d.starts_with(&format!("{}=", spec.name)));
@@ -1054,6 +1154,33 @@ add_executable(test_smoke tests/test.cpp)
         assert!(keys.contains(&"fmt".to_string()));
         assert!(keys.contains(&"Threads".to_string()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_source_packages_updates_only_current_category() {
+        let mut packages = vec![
+            custom_addsubdir_pkg("zlib", "zlibstatic"),
+            sys_pkg("Threads"),
+        ];
+
+        replace_source_packages(
+            &mut packages,
+            PkgSource::Custom,
+            [custom_addsubdir_pkg("eigen", "Eigen3::Eigen")],
+        );
+
+        assert_eq!(packages.len(), 2);
+        assert!(
+            packages
+                .iter()
+                .any(|p| p.source == PkgSource::Custom && p.name == "eigen")
+        );
+        assert!(
+            packages
+                .iter()
+                .any(|p| p.source == PkgSource::System && p.name == "Threads")
+        );
+        assert!(!packages.iter().any(|p| p.name == "zlib"));
     }
 
     #[test]
