@@ -1,4 +1,4 @@
-//! 中心仓库 (catalog) 基础设施：数据目录解析、custom 规则文件解析与校验。
+//! 中心仓库 (catalog) 基础设施：目录解析、规则发现/校验以及 custom 包注册。
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -61,7 +61,7 @@ pub struct DefineSpec {
     #[serde(default)]
     pub kind: DefineKind,
     /// bool 宏的缺省选择（Confirm 默认值）
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub default: bool,
     /// string 宏的输入提示（示例值，回车跳过）
     #[serde(default)]
@@ -78,22 +78,22 @@ pub struct SystemRule {
     #[serde(default)]
     pub description: Option<String>,
     /// 只提供 config 包的库（fmt、spdlog、Qt6 等），需要 CONFIG 模式
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub config: bool,
     /// 默认 COMPONENTS（Qt6 必须显式声明组件）
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub components: Vec<String>,
     /// 默认（CXX 工程）链接 target 列表
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<String>,
     /// C 工程的链接 target 列表（如 OpenMP 的 OpenMP_C），空则回退 links
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub c_links: Vec<String>,
     /// 交互式提问版本号时的默认提示（None 表示不提示）
     #[serde(default)]
     pub version_hint: Option<String>,
     /// 库自带宏：选择集成时交互提问（bool Confirm / string 输入值）
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub defines: Vec<DefineSpec>,
 }
 
@@ -127,9 +127,9 @@ pub struct CustomRule {
     pub include_dir: Option<String>,
     #[serde(default)]
     pub lib_dir: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub libs: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub defines: Vec<String>,
     #[serde(default)]
     pub url: Option<String>,
@@ -137,12 +137,16 @@ pub struct CustomRule {
     pub url_sha256: Option<String>,
     #[serde(default)]
     pub min_cmake: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub exclude_from_all: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub system: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub shallow: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl CustomRule {
@@ -165,7 +169,7 @@ pub struct VcpkgRule {
     pub port: Option<String>,
     #[serde(default)]
     pub link_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub features: Vec<String>,
     #[serde(default)]
     pub triplet: Option<String>,
@@ -227,6 +231,9 @@ impl ToolchainRule {
 /// 并把 cmaketool.toml 一并复制（溯源）。
 /// 目标已存在时跳过，不覆盖（幂等）。
 pub fn copy_into_project(rule: &CustomRule, src_dir: &Path, dest_dir: &Path) -> Result<()> {
+    if rule.integration == CustomIntegration::FetchContent {
+        return Ok(());
+    }
     let dest_pkg = dest_dir.join("third_party").join(&rule.name);
     if dest_pkg.exists() {
         return Ok(());
@@ -239,6 +246,267 @@ pub fn copy_into_project(rule: &CustomRule, src_dir: &Path, dest_dir: &Path) -> 
     let rule_file = src_dir.join("cmaketool.toml");
     if rule_file.is_file() {
         std::fs::copy(&rule_file, dest_pkg.join("cmaketool.toml"))?;
+    }
+    Ok(())
+}
+
+/// 将本地库注册为中心仓库 custom 包。
+///
+/// 本地集成把 `source` 的内容复制到 `<root>/custom/<name>/src/`；
+/// fetchcontent 只写规则文件。所有内容先写入同文件系统的暂存目录，校验通过后
+/// 再安装；同名目标默认拒绝，`force=true` 时先备份再替换。
+pub fn register_custom(source: &Path, rule: &CustomRule, force: bool) -> Result<PathBuf> {
+    register_custom_in(&custom_dir(), source, rule, force)
+}
+
+/// 注册 system find_package 映射规则。
+pub fn register_system(rule: &SystemRule, force: bool) -> Result<PathBuf> {
+    register_system_in(&system_dir(), rule, force)
+}
+
+/// 注册 vcpkg 包规则。
+pub fn register_vcpkg(rule: &VcpkgRule, force: bool) -> Result<PathBuf> {
+    register_vcpkg_in(&vcpkg_dir(), rule, force)
+}
+
+/// 在进入完整注册问答前检查包名和同名冲突，最终安装时仍会再次检查以避免竞态。
+pub(crate) fn check_custom_registration(name: &str, force: bool) -> Result<PathBuf> {
+    check_registration_in(&custom_dir(), "custom", name, force)
+}
+
+pub(crate) fn check_system_registration(name: &str, force: bool) -> Result<PathBuf> {
+    check_registration_in(&system_dir(), "system", name, force)
+}
+
+pub(crate) fn check_vcpkg_registration(name: &str, force: bool) -> Result<PathBuf> {
+    check_registration_in(&vcpkg_dir(), "vcpkg", name, force)
+}
+
+fn check_registration_in(root: &Path, category: &str, name: &str, force: bool) -> Result<PathBuf> {
+    validate_register_name(name)?;
+    let destination = root.join(name);
+    if path_exists(&destination) && !force {
+        bail!(
+            "中心仓库中已存在 {category} 规则 {name}: {}（如需覆盖请添加 --force）",
+            destination.display()
+        );
+    }
+    Ok(destination)
+}
+
+fn register_custom_in(
+    root: &Path,
+    source: &Path,
+    rule: &CustomRule,
+    force: bool,
+) -> Result<PathBuf> {
+    let destination = check_registration_in(root, "custom", &rule.name, force)?;
+    std::fs::create_dir_all(root)
+        .with_context(|| format!("创建 custom 仓库目录失败: {}", root.display()))?;
+
+    let needs_source = rule.integration != CustomIntegration::FetchContent;
+    let source = if needs_source {
+        if !source.is_dir() {
+            bail!("待注册库目录不存在或不是目录: {}", source.display());
+        }
+        let source = source
+            .canonicalize()
+            .with_context(|| format!("解析待注册库目录失败: {}", source.display()))?;
+        let root = root
+            .canonicalize()
+            .with_context(|| format!("解析 custom 仓库目录失败: {}", root.display()))?;
+        if root.starts_with(&source) {
+            bail!(
+                "中心仓库位于待注册目录内部，会造成递归复制: {}",
+                source.display()
+            );
+        }
+        if path_exists(&destination) && destination.canonicalize().is_ok_and(|dest| dest == source)
+        {
+            bail!(
+                "待注册目录是中心仓库包目录本身，请改用其 src/ 子目录: {}",
+                source.display()
+            );
+        }
+        Some(source)
+    } else {
+        None
+    };
+
+    let staging = unique_sibling_path(root, &format!("register-{}", rule.name));
+    let backup = unique_sibling_path(root, &format!("backup-{}", rule.name));
+    let result = (|| -> Result<PathBuf> {
+        std::fs::create_dir_all(&staging)
+            .with_context(|| format!("创建注册暂存目录失败: {}", staging.display()))?;
+        if let Some(source) = &source {
+            copy_registration_tree(source, &staging.join("src"))?;
+        }
+
+        let rule_text = toml::to_string_pretty(rule).context("序列化 custom 包规则失败")?;
+        std::fs::write(staging.join("cmaketool.toml"), rule_text)
+            .with_context(|| format!("写入 custom 包规则失败: {}", staging.display()))?;
+        check_rule_content(rule, &staging).map_err(anyhow::Error::msg)?;
+        install_staging(&staging, &destination, &backup, "custom", &rule.name, force)?;
+        Ok(destination.clone())
+    })();
+
+    if result.is_err() && staging.exists() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    result
+}
+
+fn register_system_in(root: &Path, rule: &SystemRule, force: bool) -> Result<PathBuf> {
+    register_rule_in(
+        root,
+        "system",
+        &rule.name,
+        rule,
+        force,
+        check_system_rule_content,
+    )
+}
+
+fn register_vcpkg_in(root: &Path, rule: &VcpkgRule, force: bool) -> Result<PathBuf> {
+    register_rule_in(
+        root,
+        "vcpkg",
+        &rule.name,
+        rule,
+        force,
+        check_vcpkg_rule_content,
+    )
+}
+
+fn register_rule_in<T: Serialize>(
+    root: &Path,
+    category: &str,
+    name: &str,
+    rule: &T,
+    force: bool,
+    validate: fn(&T) -> Result<(), String>,
+) -> Result<PathBuf> {
+    let destination = check_registration_in(root, category, name, force)?;
+    std::fs::create_dir_all(root)
+        .with_context(|| format!("创建 {category} 仓库目录失败: {}", root.display()))?;
+    let staging = unique_sibling_path(root, &format!("register-{category}-{name}"));
+    let backup = unique_sibling_path(root, &format!("backup-{category}-{name}"));
+    let result = (|| -> Result<PathBuf> {
+        std::fs::create_dir_all(&staging)
+            .with_context(|| format!("创建注册暂存目录失败: {}", staging.display()))?;
+        let rule_text =
+            toml::to_string_pretty(rule).with_context(|| format!("序列化 {category} 规则失败"))?;
+        std::fs::write(staging.join("cmaketool.toml"), rule_text)
+            .with_context(|| format!("写入 {category} 规则失败: {}", staging.display()))?;
+        validate(rule).map_err(anyhow::Error::msg)?;
+        install_staging(&staging, &destination, &backup, category, name, force)?;
+        Ok(destination.clone())
+    })();
+    if result.is_err() && staging.exists() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    result
+}
+
+fn install_staging(
+    staging: &Path,
+    destination: &Path,
+    backup: &Path,
+    category: &str,
+    name: &str,
+    force: bool,
+) -> Result<()> {
+    let had_destination = path_exists(destination);
+    if had_destination && !force {
+        bail!(
+            "注册期间出现同名 {category} 规则 {name}: {}（未覆盖该规则）",
+            destination.display()
+        );
+    }
+    if had_destination {
+        std::fs::rename(destination, backup)
+            .with_context(|| format!("备份已有 {category} 规则失败: {}", destination.display()))?;
+    }
+    if let Err(error) = std::fs::rename(staging, destination) {
+        if had_destination && let Err(restore_error) = std::fs::rename(backup, destination) {
+            bail!(
+                "安装 {category} 规则失败（{error}），恢复旧规则也失败（{restore_error}）；旧规则备份位于 {}",
+                backup.display()
+            );
+        }
+        return Err(error)
+            .with_context(|| format!("安装 {category} 规则失败: {}", destination.display()));
+    }
+    if had_destination && let Err(error) = remove_path(backup) {
+        eprintln!(
+            "⚠ 已完成注册，但清理旧规则备份失败: {}（{error}）",
+            backup.display()
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_register_name(name: &str) -> Result<()> {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        bail!("库名不能为空");
+    };
+    if !first.is_ascii_alphanumeric()
+        || !chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '+' | '-'))
+    {
+        bail!("库名只能包含英文字母、数字、点、下划线、加号和减号，且必须以字母或数字开头");
+    }
+    Ok(())
+}
+
+fn path_exists(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+fn remove_path(path: &Path) -> std::io::Result<()> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() || metadata.is_file() {
+        std::fs::remove_file(path)
+    } else {
+        std::fs::remove_dir_all(path)
+    }
+}
+
+/// 暂存目录放在 custom/ 的同级目录，避免 discover/validate 扫描到半成品，
+/// 同时保证最终 rename 不跨文件系统。
+fn unique_sibling_path(root: &Path, label: &str) -> PathBuf {
+    let parent = root.parent().unwrap_or(root);
+    let pid = std::process::id();
+    for suffix in 0u32.. {
+        let path = parent.join(format!(".cmaketool-{label}-{pid}-{suffix}"));
+        if !path_exists(&path) {
+            return path;
+        }
+    }
+    unreachable!()
+}
+
+fn copy_registration_tree(from: &Path, to: &Path) -> Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)
+        .with_context(|| format!("读取待注册目录失败: {}", from.display()))?
+    {
+        let entry = entry?;
+        if entry.file_name() == ".git" {
+            continue;
+        }
+        let file_type = entry.file_type()?;
+        let src = entry.path();
+        let dst = to.join(entry.file_name());
+        if file_type.is_symlink() {
+            bail!("注册暂不支持符号链接: {}", src.display());
+        } else if file_type.is_dir() {
+            copy_registration_tree(&src, &dst)?;
+        } else if file_type.is_file() {
+            std::fs::copy(&src, &dst).with_context(|| {
+                format!("复制注册文件失败: {} -> {}", src.display(), dst.display())
+            })?;
+        }
     }
     Ok(())
 }
@@ -499,7 +767,64 @@ fn check_vcpkg_rule(rule: &VcpkgRule, dir: &Path) -> Result<(), String> {
             dir_name(dir)
         );
     }
+    check_vcpkg_rule_content(rule)
+}
+
+fn check_vcpkg_rule_content(rule: &VcpkgRule) -> Result<(), String> {
+    for (field, value) in [
+        ("port", rule.port.as_deref()),
+        ("link_name", rule.link_name.as_deref()),
+        ("triplet", rule.triplet.as_deref()),
+        ("version", rule.version.as_deref()),
+        ("version_min", rule.version_min.as_deref()),
+    ] {
+        if value.is_some_and(|value| value.trim().is_empty()) {
+            return Err(format!("{field} 不能是空字符串"));
+        }
+    }
+    check_non_empty_unique("features", &rule.features)?;
+    let port = rule.port.as_deref().unwrap_or(&rule.name);
+    if !is_vcpkg_name(port) {
+        return Err(format!("vcpkg port 必须由小写字母、数字和减号组成: {port}"));
+    }
+    for feature in &rule.features {
+        if !is_vcpkg_name(feature) {
+            return Err(format!(
+                "vcpkg feature 必须由小写字母、数字和减号组成: {feature}"
+            ));
+        }
+    }
+    if rule
+        .link_name
+        .as_deref()
+        .is_some_and(|link| link.contains("::") || link.chars().any(char::is_whitespace))
+    {
+        return Err("link_name 是 target 后缀，不能包含 :: 或空白字符".to_string());
+    }
+    if rule.triplet.as_deref().is_some_and(|triplet| {
+        triplet.contains(['/', '\\']) || triplet.chars().any(char::is_whitespace)
+    }) {
+        return Err("triplet 不能包含路径分隔符或空白字符".to_string());
+    }
+    if let Some(baseline) = rule.baseline.as_deref()
+        && (baseline.len() != 40 || !baseline.chars().all(|ch| ch.is_ascii_hexdigit()))
+    {
+        return Err("baseline 必须是 40 位十六进制 Git 提交哈希".to_string());
+    }
+    if rule.version_min.is_some() && rule.baseline.is_none() {
+        return Err("使用 version_min 时必须同时填写 builtin-baseline".to_string());
+    }
     Ok(())
+}
+
+fn is_vcpkg_name(value: &str) -> bool {
+    value
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit())
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
 }
 
 /// 单条 system 规则校验：name 非空（否则失败），name 与目录名不一致时告警，
@@ -521,7 +846,51 @@ fn check_system_rule(rule: &SystemRule, dir: &Path) -> Result<(), String> {
             rule.name, rule.name, rule.name
         );
     }
+    check_system_rule_content(rule)
+}
+
+fn check_system_rule_content(rule: &SystemRule) -> Result<(), String> {
+    check_non_empty_unique("components", &rule.components)?;
+    check_non_empty_unique("links", &rule.links)?;
+    check_non_empty_unique("c_links", &rule.c_links)?;
+    for (index, define) in rule.defines.iter().enumerate() {
+        if !is_c_identifier(&define.name) {
+            return Err(format!(
+                "defines[{}].name 不是有效的 C/C++ 宏名: {}",
+                index, define.name
+            ));
+        }
+        if rule.defines[..index]
+            .iter()
+            .any(|previous| previous.name == define.name)
+        {
+            return Err(format!("defines 中存在重复宏名: {}", define.name));
+        }
+        if define.kind == DefineKind::String && define.default {
+            return Err(format!("string 宏 {} 不能设置 default=true", define.name));
+        }
+    }
     Ok(())
+}
+
+fn check_non_empty_unique(field: &str, values: &[String]) -> Result<(), String> {
+    for (index, value) in values.iter().enumerate() {
+        if value.trim().is_empty() {
+            return Err(format!("{field} 不能包含空值"));
+        }
+        if values[..index].contains(value) {
+            return Err(format!("{field} 包含重复值: {value}"));
+        }
+    }
+    Ok(())
+}
+
+fn is_c_identifier(value: &str) -> bool {
+    let mut chars = value.chars();
+    chars
+        .next()
+        .is_some_and(|ch| ch == '_' || ch.is_ascii_alphabetic())
+        && chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
 }
 
 /// 单条工具链模板校验：name 非空（否则失败），name 与目录名不一致时告警。
@@ -548,10 +917,26 @@ fn check_rule(rule: &CustomRule, dir: &Path) -> Result<(), String> {
     if rule.name != dir_name {
         println!("⚠ {}: 规则 name 与目录名不一致（{dir_name}）", rule.name);
     }
+    check_rule_content(rule, dir)
+}
+
+fn check_rule_content(rule: &CustomRule, dir: &Path) -> Result<(), String> {
+    for (field, value) in [
+        ("subdir", rule.subdir.as_deref()),
+        ("include_dir", rule.include_dir.as_deref()),
+        ("lib_dir", rule.lib_dir.as_deref()),
+    ] {
+        if let Some(value) = value.filter(|value| !value.trim().is_empty()) {
+            check_relative_rule_path(field, value)?;
+        }
+    }
     match rule.integration {
         CustomIntegration::FetchContent => {
-            if rule.url.as_deref().is_none_or(|u| u.trim().is_empty()) {
+            let Some(url) = rule.url.as_deref().filter(|url| !url.trim().is_empty()) else {
                 return Err("fetchcontent 集成必须声明非空 url".to_string());
+            };
+            if looks_like_archive_url(url) {
+                return Err("fetchcontent 当前只支持 Git 仓库 URL，不支持归档下载 URL".to_string());
             }
         }
         _ => {
@@ -563,6 +948,16 @@ fn check_rule(rule: &CustomRule, dir: &Path) -> Result<(), String> {
                 ));
             }
             if rule.integration == CustomIntegration::Prebuilt {
+                if rule.include_dir.is_none()
+                    && rule.lib_dir.is_none()
+                    && rule.libs.is_empty()
+                    && rule.defines.is_empty()
+                {
+                    return Err(
+                        "prebuilt 集成至少需要 include_dir、lib_dir、libs 或 defines 之一"
+                            .to_string(),
+                    );
+                }
                 if let Some(inc) = rule.include_dir.as_deref() {
                     let p = src.join(inc);
                     if !p.exists() {
@@ -577,13 +972,21 @@ fn check_rule(rule: &CustomRule, dir: &Path) -> Result<(), String> {
                 }
             }
             if rule.integration == CustomIntegration::AddSubdirectory
-                && let Some(sub) = rule.subdir.as_deref()
-                && sub != "."
-                && !src.join(sub).exists()
+                && let Some(sub) = rule.subdir.as_deref().filter(|sub| !sub.is_empty())
+                && !src.join(sub).join("CMakeLists.txt").is_file()
             {
                 return Err(format!(
-                    "subdir '{sub}' 不存在: {}",
-                    src.join(sub).display()
+                    "subdir '{sub}' 缺少 CMakeLists.txt: {}",
+                    src.join(sub).join("CMakeLists.txt").display()
+                ));
+            }
+            if rule.integration == CustomIntegration::AddSubdirectory
+                && rule.subdir.as_deref().is_none_or(|sub| sub.is_empty())
+                && !src.join("CMakeLists.txt").is_file()
+            {
+                return Err(format!(
+                    "包根目录缺少 CMakeLists.txt: {}",
+                    src.join("CMakeLists.txt").display()
                 ));
             }
         }
@@ -594,6 +997,34 @@ fn check_rule(rule: &CustomRule, dir: &Path) -> Result<(), String> {
         return Err("url_sha256 应为 64 位十六进制字符串".to_string());
     }
     Ok(())
+}
+
+fn check_relative_rule_path(field: &str, value: &str) -> Result<(), String> {
+    use std::path::Component;
+
+    if value.contains('\\') {
+        return Err(format!("{field} 必须使用正斜杠表示相对路径: {value}"));
+    }
+    let path = Path::new(value);
+    if path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir | Component::RootDir))
+    {
+        return Err(format!("{field} 必须是包目录内的相对路径: {value}"));
+    }
+    Ok(())
+}
+
+fn looks_like_archive_url(url: &str) -> bool {
+    let path = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .to_ascii_lowercase();
+    [".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz"]
+        .iter()
+        .any(|suffix| path.ends_with(suffix))
 }
 
 /// list-custom 命令主体。
@@ -632,6 +1063,266 @@ mod tests {
     use super::*;
 
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn register_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("cmt-register-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn custom_rule(name: &str, integration: CustomIntegration) -> CustomRule {
+        CustomRule {
+            name: name.to_string(),
+            description: Some("测试库".to_string()),
+            version: Some("1.0.0".to_string()),
+            integration,
+            target: Some(format!("{name}::{name}")),
+            subdir: None,
+            include_dir: None,
+            lib_dir: None,
+            libs: vec![],
+            defines: vec![],
+            url: None,
+            url_sha256: None,
+            min_cmake: None,
+            exclude_from_all: false,
+            system: false,
+            shallow: false,
+        }
+    }
+
+    fn system_rule(name: &str) -> SystemRule {
+        SystemRule {
+            name: name.to_string(),
+            description: Some("测试 system 规则".to_string()),
+            config: true,
+            components: vec!["Core".to_string()],
+            links: vec![format!("{name}::Core")],
+            c_links: vec![],
+            version_hint: Some("1.0".to_string()),
+            defines: vec![DefineSpec {
+                name: "DEMO_ENABLED".to_string(),
+                description: Some("启用功能".to_string()),
+                kind: DefineKind::Bool,
+                default: true,
+                hint: None,
+            }],
+        }
+    }
+
+    fn vcpkg_rule(name: &str) -> VcpkgRule {
+        VcpkgRule {
+            name: name.to_string(),
+            description: Some("测试 vcpkg 规则".to_string()),
+            port: Some(name.to_ascii_lowercase()),
+            link_name: Some("core".to_string()),
+            features: vec!["unicode".to_string()],
+            triplet: Some("x64-linux".to_string()),
+            version: Some("1.0.0".to_string()),
+            version_min: Some("1.0.0".to_string()),
+            baseline: Some("a".repeat(40)),
+        }
+    }
+
+    #[test]
+    fn register_custom_copies_source_and_writes_rule() {
+        let base = register_test_dir("copy");
+        let source = base.join("source");
+        std::fs::create_dir_all(source.join("include/demo")).unwrap();
+        std::fs::create_dir_all(source.join(".git")).unwrap();
+        std::fs::write(
+            source.join("CMakeLists.txt"),
+            "add_library(demo INTERFACE)\n",
+        )
+        .unwrap();
+        std::fs::write(source.join("include/demo/demo.hpp"), "#pragma once\n").unwrap();
+        std::fs::write(source.join(".git/config"), "不应复制").unwrap();
+        let root = base.join("repositories/custom");
+        let rule = custom_rule("demo", CustomIntegration::AddSubdirectory);
+
+        let destination = register_custom_in(&root, &source, &rule, false).unwrap();
+
+        assert_eq!(destination, root.join("demo"));
+        assert!(destination.join("src/CMakeLists.txt").is_file());
+        assert!(destination.join("src/include/demo/demo.hpp").is_file());
+        assert!(!destination.join("src/.git").exists());
+        let loaded = CustomRule::load(&destination).unwrap();
+        assert_eq!(loaded.name, "demo");
+        assert_eq!(loaded.integration, CustomIntegration::AddSubdirectory);
+        let rule_text = std::fs::read_to_string(destination.join("cmaketool.toml")).unwrap();
+        assert!(!rule_text.contains("libs = []"));
+        assert!(!rule_text.contains("shallow = false"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn register_fetchcontent_does_not_require_source() {
+        let base = register_test_dir("fetch");
+        let root = base.join("repositories/custom");
+        let mut rule = custom_rule("fmt", CustomIntegration::FetchContent);
+        rule.url = Some("https://github.com/fmtlib/fmt".to_string());
+
+        let destination = register_custom_in(&root, &base.join("missing"), &rule, false).unwrap();
+
+        assert!(destination.join("cmaketool.toml").is_file());
+        assert!(!destination.join("src").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn register_custom_rejects_conflict_and_force_replaces_it() {
+        let base = register_test_dir("force");
+        let source = base.join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("new.txt"), "new").unwrap();
+        let root = base.join("repositories/custom");
+        let destination = root.join("demo");
+        std::fs::create_dir_all(&destination).unwrap();
+        std::fs::write(destination.join("old.txt"), "old").unwrap();
+        let mut rule = custom_rule("demo", CustomIntegration::Prebuilt);
+        rule.libs = vec!["demo".to_string()];
+
+        assert!(register_custom_in(&root, &source, &rule, false).is_err());
+        assert!(destination.join("old.txt").is_file());
+
+        register_custom_in(&root, &source, &rule, true).unwrap();
+        assert!(!destination.join("old.txt").exists());
+        assert!(destination.join("src/new.txt").is_file());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn register_custom_validation_failure_leaves_no_package() {
+        let base = register_test_dir("invalid");
+        let source = base.join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        let root = base.join("repositories/custom");
+        let mut rule = custom_rule("demo", CustomIntegration::Prebuilt);
+        rule.include_dir = Some("missing-include".to_string());
+
+        assert!(register_custom_in(&root, &source, &rule, false).is_err());
+        assert!(!root.join("demo").exists());
+        assert!(validate_register_name("../demo").is_err());
+        assert!(validate_register_name("演示库").is_err());
+        assert!(check_relative_rule_path("include_dir", "../outside").is_err());
+        assert!(check_relative_rule_path("include_dir", "/outside").is_err());
+        assert!(looks_like_archive_url(
+            "https://example.com/demo.tar.gz?download=1"
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn fetchcontent_custom_does_not_copy_src_into_project() {
+        let base = register_test_dir("fetch-copy");
+        let source = base.join("repository-package");
+        std::fs::create_dir_all(&source).unwrap();
+        let mut rule = custom_rule("fmt", CustomIntegration::FetchContent);
+        rule.url = Some("https://github.com/fmtlib/fmt".to_string());
+
+        copy_into_project(&rule, &source, &base.join("project")).unwrap();
+
+        assert!(!base.join("project/third_party/fmt").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn register_custom_rejects_repository_inside_source() {
+        let base = register_test_dir("recursive");
+        let source = base.join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        let root = source.join("repositories/custom");
+        let rule = custom_rule("demo", CustomIntegration::AddSubdirectory);
+
+        assert!(register_custom_in(&root, &source, &rule, false).is_err());
+        assert!(!root.join("demo").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn register_system_writes_loadable_rule() {
+        let base = register_test_dir("system-rule");
+        let root = base.join("repositories/system");
+        let rule = system_rule("DemoSystem");
+
+        let destination = register_system_in(&root, &rule, false).unwrap();
+
+        let loaded = SystemRule::load(&destination).unwrap();
+        assert_eq!(loaded.name, "DemoSystem");
+        assert_eq!(loaded.links, vec!["DemoSystem::Core"]);
+        assert_eq!(loaded.defines.len(), 1);
+        assert!(loaded.defines[0].default);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn register_vcpkg_writes_loadable_rule() {
+        let base = register_test_dir("vcpkg-rule");
+        let root = base.join("repositories/vcpkg");
+        let rule = vcpkg_rule("DemoVcpkg");
+
+        let destination = register_vcpkg_in(&root, &rule, false).unwrap();
+
+        let loaded = VcpkgRule::load(&destination).unwrap();
+        assert_eq!(loaded.name, "DemoVcpkg");
+        assert_eq!(loaded.port.as_deref(), Some("demovcpkg"));
+        assert_eq!(loaded.features, vec!["unicode"]);
+        assert_eq!(loaded.baseline.as_deref(), Some("a".repeat(40).as_str()));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn register_system_and_vcpkg_reject_invalid_content() {
+        let base = register_test_dir("mapped-invalid");
+        let mut system = system_rule("DemoSystem");
+        system.defines[0].name = "NOT-A-MACRO".to_string();
+        let system_root = base.join("repositories/system");
+        assert!(register_system_in(&system_root, &system, false).is_err());
+        assert!(!system_root.join("DemoSystem").exists());
+
+        let mut vcpkg = vcpkg_rule("DemoVcpkg");
+        vcpkg.baseline = Some("invalid".to_string());
+        let vcpkg_root = base.join("repositories/vcpkg");
+        assert!(register_vcpkg_in(&vcpkg_root, &vcpkg, false).is_err());
+        assert!(!vcpkg_root.join("DemoVcpkg").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn register_system_and_vcpkg_conflict_and_force_replace() {
+        let base = register_test_dir("mapped-force");
+
+        let system_root = base.join("repositories/system");
+        let mut system = system_rule("DemoSystem");
+        register_system_in(&system_root, &system, false).unwrap();
+        system.description = Some("新 system 规则".to_string());
+        assert!(register_system_in(&system_root, &system, false).is_err());
+        register_system_in(&system_root, &system, true).unwrap();
+        assert_eq!(
+            SystemRule::load(&system_root.join("DemoSystem"))
+                .unwrap()
+                .description
+                .as_deref(),
+            Some("新 system 规则")
+        );
+
+        let vcpkg_root = base.join("repositories/vcpkg");
+        let mut vcpkg = vcpkg_rule("DemoVcpkg");
+        register_vcpkg_in(&vcpkg_root, &vcpkg, false).unwrap();
+        vcpkg.description = Some("新 vcpkg 规则".to_string());
+        assert!(register_vcpkg_in(&vcpkg_root, &vcpkg, false).is_err());
+        register_vcpkg_in(&vcpkg_root, &vcpkg, true).unwrap();
+        assert_eq!(
+            VcpkgRule::load(&vcpkg_root.join("DemoVcpkg"))
+                .unwrap()
+                .description
+                .as_deref(),
+            Some("新 vcpkg 规则")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn discover_vcpkg_scans_repo() {

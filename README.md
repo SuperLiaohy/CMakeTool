@@ -9,6 +9,9 @@ CMake 文件生成器：交互式或命令行创建 CMakeLists.txt、.cmake 模�
 cmaketool init [-o <dir>] [--name <name>]   # 交互式创建项目，全量生成文件
 cmaketool deps [-o <dir>]                   # 交互式增量追加依赖到 cmake/deps.cmake
 cmaketool new -n <name> ...                 # 手动参数直接生成
+cmaketool register custom [<dir>] [--force] # 注册 custom 本地库或 FetchContent 规则
+cmaketool register system [--force]         # 注册 system find_package 映射规则
+cmaketool register vcpkg [--force]          # 注册 vcpkg 包规则
 
 # 仓库与模块管理
 cmaketool list-modules   # 查看可用 cmake 模块
@@ -172,8 +175,39 @@ custom 依赖来自中心仓库的 `<root>/custom/<pkg>/`：
 复制 `cmaketool.toml` 用于溯源。目标目录已存在时直接跳过，不覆盖（幂等）。
 规则 name 与目录名不一致时只提示、不报错。
 
+#### 注册依赖规则
+
+`register` 按依赖来源分为 `custom`、`system`、`vcpkg` 三个子命令：
+
+```bash
+cmaketool register custom                  # 注册当前目录
+cmaketool register custom ../mylib         # 注册指定目录
+cmaketool register custom ../mylib --force # 覆盖同名 custom 包
+cmaketool register system                  # 注册 find_package 映射规则
+cmaketool register vcpkg                   # 注册 vcpkg 包规则
+```
+
+`register custom` 会交互询问库名、集成方式、描述、版本以及对应集成方式的
+专属字段。目录参数缺省为当前目录；`add_subdirectory` 和 `prebuilt` 会把源目录的内容递归复制到
+`<root>/custom/<name>/src/`（自动忽略 `.git/`）；`fetchcontent` 只生成规则文件，
+不复制本地目录。FetchContent 当前只接受 Git 仓库 URL。符号链接暂不支持，
+遇到时注册失败并保留原仓库内容。
+
+`register system` 会询问 find_package 名称、CONFIG 模式、COMPONENTS、C/CXX
+链接 target、最低版本提示，以及 bool/string 编译宏配置，并写入
+`<root>/system/<name>/cmaketool.toml`。
+
+`register vcpkg` 会询问 port、链接 target 后缀、features、triplet、展示版本、
+manifest 最低版本和 builtin-baseline，并写入
+`<root>/vcpkg/<name>/cmaketool.toml`。
+
+三类注册都会先在中心仓库同一文件系统内创建暂存规则并复用对应的 `validate`
+校验；全部成功后才安装到正式目录，不留下半成品。中心仓库已有同名规则时
+默认拒绝覆盖；只有在具体子命令后显式传入 `--force` 才会备份并替换旧规则。
+
 配套命令：
 
+- `cmaketool register custom|system|vcpkg`：向中心仓库注册依赖规则
 - `cmaketool list-custom`：列出中心仓库所有 custom 包（名称、版本、集成方式、描述）
 - `cmaketool validate`：校验全部规则（custom / vcpkg / system / toolchains），
   逐包打印 `✓` / `✗`，检查解析、`src/` 存在性、prebuilt 的 include_dir/lib_dir

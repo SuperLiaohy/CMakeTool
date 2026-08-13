@@ -2,6 +2,7 @@ mod config;
 mod generate;
 mod interactive;
 mod modules;
+mod register;
 mod repo;
 mod ui;
 
@@ -34,6 +35,11 @@ enum Command {
         /// 项目目录
         #[arg(short, long, default_value = ".")]
         output: PathBuf,
+    },
+    /// 向中心仓库注册依赖规则
+    Register {
+        #[command(subcommand)]
+        command: RegisterCommand,
     },
     /// 手动参数直接生成
     New {
@@ -81,8 +87,33 @@ enum Command {
     ListModules,
     /// 列出中心仓库中的 custom 包
     ListCustom,
-    /// 校验中心仓库 custom 规则
+    /// 校验中心仓库全部规则
     Validate,
+}
+
+#[derive(Subcommand)]
+enum RegisterCommand {
+    /// 注册 custom 本地库或 FetchContent 规则
+    Custom {
+        /// 待注册库的源码或产物目录
+        #[arg(default_value = ".")]
+        source: PathBuf,
+        /// 覆盖中心仓库中的同名 custom 包
+        #[arg(long)]
+        force: bool,
+    },
+    /// 注册 system find_package 映射规则
+    System {
+        /// 覆盖中心仓库中的同名 system 规则
+        #[arg(long)]
+        force: bool,
+    },
+    /// 注册 vcpkg 包规则
+    Vcpkg {
+        /// 覆盖中心仓库中的同名 vcpkg 规则
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 struct NewArgs {
@@ -105,6 +136,11 @@ fn main() -> Result<()> {
     match cli.cmd {
         Command::Init { output, name } => interactive::run(name.as_deref(), &output),
         Command::Deps { output } => interactive::run_deps(&output),
+        Command::Register { command } => match command {
+            RegisterCommand::Custom { source, force } => register::run_custom(&source, force),
+            RegisterCommand::System { force } => register::run_system(force),
+            RegisterCommand::Vcpkg { force } => register::run_vcpkg(force),
+        },
         Command::New {
             name,
             kind,
@@ -270,4 +306,46 @@ fn system_package_from_spec(spec: &str, rules: &[crate::repo::SystemRule]) -> Pa
         pkg.version = version;
     }
     pkg
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn register_requires_category() {
+        assert!(Cli::try_parse_from(["cmaketool", "register"]).is_err());
+    }
+
+    #[test]
+    fn register_categories_parse() {
+        let custom =
+            Cli::try_parse_from(["cmaketool", "register", "custom", "vendor/demo", "--force"])
+                .unwrap();
+        assert!(matches!(
+            custom.cmd,
+            Command::Register {
+                command: RegisterCommand::Custom {
+                    source,
+                    force: true
+                }
+            } if source == std::path::Path::new("vendor/demo")
+        ));
+
+        let system = Cli::try_parse_from(["cmaketool", "register", "system", "--force"]).unwrap();
+        assert!(matches!(
+            system.cmd,
+            Command::Register {
+                command: RegisterCommand::System { force: true }
+            }
+        ));
+
+        let vcpkg = Cli::try_parse_from(["cmaketool", "register", "vcpkg"]).unwrap();
+        assert!(matches!(
+            vcpkg.cmd,
+            Command::Register {
+                command: RegisterCommand::Vcpkg { force: false }
+            }
+        ));
+    }
 }
