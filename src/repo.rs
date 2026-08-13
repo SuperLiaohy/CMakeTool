@@ -41,7 +41,7 @@ pub fn system_dir() -> PathBuf {
     repo_root().join("system")
 }
 
-/// 库自带宏的声明（system 映射表内）：bool 宏交互 Confirm、string 宏交互输入值。
+/// 库自带宏的声明：bool 宏交互 Confirm、string 宏交互输入值。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DefineKind {
@@ -131,6 +131,9 @@ pub struct CustomRule {
     pub libs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub defines: Vec<String>,
+    /// 可交互选择的编译宏；与 prebuilt 固定注入的 `defines` 分开。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub define_options: Vec<DefineSpec>,
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default)]
@@ -181,6 +184,9 @@ pub struct VcpkgRule {
     /// manifest 顶层 builtin-baseline（锁定 vcpkg 仓库版本）
     #[serde(default)]
     pub baseline: Option<String>,
+    /// 选择集成时可配置的编译宏。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub defines: Vec<DefineSpec>,
 }
 
 impl VcpkgRule {
@@ -783,6 +789,7 @@ fn check_vcpkg_rule_content(rule: &VcpkgRule) -> Result<(), String> {
         }
     }
     check_non_empty_unique("features", &rule.features)?;
+    check_define_specs("defines", &rule.defines)?;
     let port = rule.port.as_deref().unwrap_or(&rule.name);
     if !is_vcpkg_name(port) {
         return Err(format!("vcpkg port 必须由小写字母、数字和减号组成: {port}"));
@@ -853,18 +860,22 @@ fn check_system_rule_content(rule: &SystemRule) -> Result<(), String> {
     check_non_empty_unique("components", &rule.components)?;
     check_non_empty_unique("links", &rule.links)?;
     check_non_empty_unique("c_links", &rule.c_links)?;
-    for (index, define) in rule.defines.iter().enumerate() {
+    check_define_specs("defines", &rule.defines)
+}
+
+fn check_define_specs(field: &str, defines: &[DefineSpec]) -> Result<(), String> {
+    for (index, define) in defines.iter().enumerate() {
         if !is_c_identifier(&define.name) {
             return Err(format!(
-                "defines[{}].name 不是有效的 C/C++ 宏名: {}",
-                index, define.name
+                "{field}[{index}].name 不是有效的 C/C++ 宏名: {}",
+                define.name
             ));
         }
-        if rule.defines[..index]
+        if defines[..index]
             .iter()
             .any(|previous| previous.name == define.name)
         {
-            return Err(format!("defines 中存在重复宏名: {}", define.name));
+            return Err(format!("{field} 中存在重复宏名: {}", define.name));
         }
         if define.kind == DefineKind::String && define.default {
             return Err(format!("string 宏 {} 不能设置 default=true", define.name));
@@ -921,6 +932,7 @@ fn check_rule(rule: &CustomRule, dir: &Path) -> Result<(), String> {
 }
 
 fn check_rule_content(rule: &CustomRule, dir: &Path) -> Result<(), String> {
+    check_define_specs("define_options", &rule.define_options)?;
     for (field, value) in [
         ("subdir", rule.subdir.as_deref()),
         ("include_dir", rule.include_dir.as_deref()),
@@ -952,9 +964,10 @@ fn check_rule_content(rule: &CustomRule, dir: &Path) -> Result<(), String> {
                     && rule.lib_dir.is_none()
                     && rule.libs.is_empty()
                     && rule.defines.is_empty()
+                    && rule.define_options.is_empty()
                 {
                     return Err(
-                        "prebuilt 集成至少需要 include_dir、lib_dir、libs 或 defines 之一"
+                        "prebuilt 集成至少需要 include_dir、lib_dir、libs、defines 或 define_options 之一"
                             .to_string(),
                     );
                 }
@@ -1083,6 +1096,13 @@ mod tests {
             lib_dir: None,
             libs: vec![],
             defines: vec![],
+            define_options: vec![DefineSpec {
+                name: "DEMO_OPTION".to_string(),
+                description: Some("测试选项".to_string()),
+                kind: DefineKind::Bool,
+                default: true,
+                hint: None,
+            }],
             url: None,
             url_sha256: None,
             min_cmake: None,
@@ -1122,6 +1142,13 @@ mod tests {
             version: Some("1.0.0".to_string()),
             version_min: Some("1.0.0".to_string()),
             baseline: Some("a".repeat(40)),
+            defines: vec![DefineSpec {
+                name: "DEMO_VCPKG_OPTION".to_string(),
+                description: None,
+                kind: DefineKind::Bool,
+                default: true,
+                hint: None,
+            }],
         }
     }
 
@@ -1150,6 +1177,7 @@ mod tests {
         let loaded = CustomRule::load(&destination).unwrap();
         assert_eq!(loaded.name, "demo");
         assert_eq!(loaded.integration, CustomIntegration::AddSubdirectory);
+        assert_eq!(loaded.define_options[0].name, "DEMO_OPTION");
         let rule_text = std::fs::read_to_string(destination.join("cmaketool.toml")).unwrap();
         assert!(!rule_text.contains("libs = []"));
         assert!(!rule_text.contains("shallow = false"));
@@ -1268,6 +1296,7 @@ mod tests {
         assert_eq!(loaded.name, "DemoVcpkg");
         assert_eq!(loaded.port.as_deref(), Some("demovcpkg"));
         assert_eq!(loaded.features, vec!["unicode"]);
+        assert_eq!(loaded.defines[0].name, "DEMO_VCPKG_OPTION");
         assert_eq!(loaded.baseline.as_deref(), Some("a".repeat(40).as_str()));
         let _ = std::fs::remove_dir_all(&base);
     }

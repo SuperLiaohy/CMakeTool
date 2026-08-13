@@ -125,15 +125,19 @@ pub(crate) fn render_deps_target_block(pkgs: &[Package], languages: &[String]) -
         })
         .map(|p| prebuilt_lines("${target}", p))
         .collect();
-    let mut sys_defines: Vec<String> = pkgs
+    let mut selected_defines: Vec<String> = pkgs
         .iter()
-        .filter(|p| p.source == PkgSource::System)
         .flat_map(|p| p.defines.iter().cloned())
         .collect();
-    sys_defines.dedup();
+    let mut unique_defines = Vec::new();
+    for define in selected_defines.drain(..) {
+        if !unique_defines.contains(&define) {
+            unique_defines.push(define);
+        }
+    }
     let links = dep_links(pkgs, languages);
     if prebuilt_body.is_empty()
-        && sys_defines.is_empty()
+        && unique_defines.is_empty()
         && links.required.is_empty()
         && links.optional.is_empty()
     {
@@ -143,10 +147,10 @@ pub(crate) fn render_deps_target_block(pkgs: &[Package], languages: &[String]) -
     if !prebuilt_body.is_empty() {
         s.push_str(&indent(&prebuilt_body));
     }
-    if !sys_defines.is_empty() {
+    if !unique_defines.is_empty() {
         s.push_str(&indent(&format!(
             "target_compile_definitions(${{target}} PRIVATE {})\n",
-            sys_defines.join(" ")
+            unique_defines.join(" ")
         )));
     }
     if !links.required.is_empty() {

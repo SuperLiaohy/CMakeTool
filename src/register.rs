@@ -49,6 +49,7 @@ pub fn run_custom(source: &Path, force: bool) -> Result<()> {
         lib_dir: None,
         libs: vec![],
         defines: vec![],
+        define_options: vec![],
         url: None,
         url_sha256: None,
         min_cmake: None,
@@ -82,6 +83,7 @@ pub fn run_custom(source: &Path, force: bool) -> Result<()> {
                 .interact()?;
         }
     }
+    rule.define_options = input_defines()?;
 
     let destination = crate::repo::register_custom(&source, &rule, force)?;
     println!("✓ 已注册 {}", rule.name);
@@ -105,7 +107,7 @@ pub fn run_system(force: bool) -> Result<()> {
         println!("提示: 未声明 links，将回退链接 {name}::{name}");
     }
     let c_links = input_list("C 链接 targets（逗号分隔，可留空，缺省沿用 CXX）")?;
-    let defines = input_system_defines()?;
+    let defines = input_defines()?;
 
     let rule = SystemRule {
         name,
@@ -137,6 +139,7 @@ pub fn run_vcpkg(force: bool) -> Result<()> {
         version: input_optional("展示版本（可留空）")?,
         version_min: input_optional("manifest 最低版本 version>=（可留空）")?,
         baseline: input_optional("builtin-baseline 提交（可留空）")?,
+        defines: input_defines()?,
     };
     let destination = crate::repo::register_vcpkg(&rule, force)?;
     println!("✓ 已注册 vcpkg 规则 {}", rule.name);
@@ -144,7 +147,7 @@ pub fn run_vcpkg(force: bool) -> Result<()> {
     Ok(())
 }
 
-fn input_system_defines() -> Result<Vec<DefineSpec>> {
+fn input_defines() -> Result<Vec<DefineSpec>> {
     let mut defines = Vec::new();
     while Confirm::new()
         .with_prompt("添加编译宏配置？")

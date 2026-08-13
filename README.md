@@ -72,8 +72,8 @@ custom 包复制到 `third_party/`，vcpkg 包合并进 `vcpkg.json`。新增 vc
 依赖在 init / deps 的「依赖类别」步骤选择，三类可自由组合。选择界面是树形导航：
 `↑↓` 移动，`→`/`Enter` 进入下一层，`←` 返回上一层（顶层按 `←` 无动作，
 选择“完成”后结束），
-包列表里 `Space` 勾选、`→` 直接进入当前包的配置（REQUIRED/版本/宏、
-vcpkg 的 features、custom 的规则摘要），`Enter` 确认勾选。按 `←` 返回时，
+包列表里 `Space` 勾选、`→` 直接进入当前包的配置（system 的 REQUIRED/版本/宏、
+vcpkg 的 REQUIRED/features/宏、custom 的规则摘要/宏），`Enter` 确认勾选。按 `←` 返回时，
 如果选择或配置发生变化，会先询问是否保存后返回；没有变化则直接返回。
 列表超过终端高度时按页显示；确认后会像其他 init 控件一样在主屏保留
 `提示: 选择结果`，方便回看整个配置过程。
@@ -145,6 +145,10 @@ kind = "string"
 hint = "2"
 ```
 
+vcpkg 规则同样使用 `[[defines]]`；custom 为了与 prebuilt 的固定
+`defines = [...]` 兼容，使用 `[[define_options]]`。两者的子字段和交互方式
+与 system 一致，选中结果也会生成 `target_compile_definitions`。
+
 `new --package` 也从同一张映射表取元数据。
 
 ### 中心仓库
@@ -187,8 +191,8 @@ cmaketool register system                  # 注册 find_package 映射规则
 cmaketool register vcpkg                   # 注册 vcpkg 包规则
 ```
 
-`register custom` 会交互询问库名、集成方式、描述、版本以及对应集成方式的
-专属字段。目录参数缺省为当前目录；`add_subdirectory` 和 `prebuilt` 会把源目录的内容递归复制到
+`register custom` 会交互询问库名、集成方式、描述、版本、对应集成方式的
+专属字段以及 bool/string 编译宏配置。目录参数缺省为当前目录；`add_subdirectory` 和 `prebuilt` 会把源目录的内容递归复制到
 `<root>/custom/<name>/src/`（自动忽略 `.git/`）；`fetchcontent` 只生成规则文件，
 不复制本地目录。FetchContent 当前只接受 Git 仓库 URL。符号链接暂不支持，
 遇到时注册失败并保留原仓库内容。
@@ -198,7 +202,7 @@ cmaketool register vcpkg                   # 注册 vcpkg 包规则
 `<root>/system/<name>/cmaketool.toml`。
 
 `register vcpkg` 会询问 port、链接 target 后缀、features、triplet、展示版本、
-manifest 最低版本和 builtin-baseline，并写入
+manifest 最低版本、builtin-baseline 和 bool/string 编译宏配置，并写入
 `<root>/vcpkg/<name>/cmaketool.toml`。
 
 三类注册都会先在中心仓库同一文件系统内创建暂存规则并复用对应的 `validate`
@@ -228,6 +232,7 @@ manifest 最低版本和 builtin-baseline，并写入
 | `lib_dir` | 否 | prebuilt 的库目录（相对 `src/`），生成 `target_link_directories`，`validate` 校验存在性 |
 | `libs` | 否 | prebuilt 要链接的库名列表 |
 | `defines` | 否 | prebuilt 要注入的编译宏列表 |
+| `[[define_options]]` | 否 | custom 包的可交互宏配置，字段与 system 的 `[[defines]]` 一致 |
 | `url` | 是（fetchcontent） | 远程 git 仓库地址 |
 | `url_sha256` | 否 | 远程产物校验值，生成 `URL_HASH SHA256=...`；`validate` 要求 64 位十六进制 |
 | `shallow` | 否 | fetchcontent 浅克隆（`GIT_SHALLOW TRUE`） |
@@ -318,6 +323,11 @@ triplet = ""            # 交叉编译时的目标 triplet
 version = "10.2.1"      # 展示用
 version_min = "10.2.1"  # 可选：manifest 依赖的 "version>=" 约束
 baseline = "..."        # 可选：manifest 顶层 builtin-baseline（锁定 vcpkg 仓库版本）
+
+[[defines]]
+name = "FMT_HEADER_ONLY"
+kind = "bool"
+default = false
 ```
 
 选择 vcpkg 包后生成 `vcpkg.json`（manifest 模式，顶层 `dependencies`，

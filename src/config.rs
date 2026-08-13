@@ -202,7 +202,7 @@ pub struct Package {
     /// system：C 工程的链接 target 列表（如 OpenMP 的 OpenMP_C）；空则回退 links
     #[serde(default)]
     pub c_links: Vec<String>,
-    /// system：所选宏（映射表 defines 交互结果），bool 宏为裸名、string 宏为 NAME=value，
+    /// 依赖规则中所选宏，bool 宏为裸名、string 宏为 NAME=value，
     /// 渲染为 target_compile_definitions
     #[serde(default)]
     pub defines: Vec<String>,

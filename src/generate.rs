@@ -296,6 +296,13 @@ fn render_target(t: &Target, cfg: &Config) -> String {
                             .unwrap_or(false);
                         if is_prebuilt {
                             s.push_str(&prebuilt_lines(&t.name, pk));
+                            if !pk.defines.is_empty() {
+                                s.push_str(&format!(
+                                    "target_compile_definitions({} PRIVATE {})\n",
+                                    t.name,
+                                    pk.defines.join(" ")
+                                ));
+                            }
                         } else if let Some(dep) = pk.custom.as_ref() {
                             links.push(dep.target.clone().unwrap_or_else(|| pk.name.clone()));
                         }
@@ -1419,6 +1426,48 @@ mod tests {
         ));
         assert!(deps.contains("find_package(SDL2 2.0 REQUIRED)"));
         assert!(deps.contains("target_link_libraries(${target} PRIVATE SDL2::SDL2)"));
+    }
+
+    #[test]
+    fn custom_and_vcpkg_package_defines_rendered() {
+        let mut custom = custom_pkg(
+            "custom_demo",
+            CustomDep {
+                integration: CustomIntegration::AddSubdirectory,
+                target: Some("custom_demo".to_string()),
+                ..Default::default()
+            },
+        );
+        custom.defines = vec!["CUSTOM_FEATURE".to_string()];
+        let mut vcpkg = vcpkg_pkg("fmt");
+        vcpkg.defines = vec!["FMT_HEADER_ONLY".to_string()];
+        let cfg = cfg_with_modules(
+            vec![custom, vcpkg],
+            vec!["custom_demo", "fmt"],
+            vec!["deps"],
+        );
+        let deps = file(&cfg, "cmake/deps.cmake");
+        assert!(deps.contains(
+            "target_compile_definitions(${target} PRIVATE CUSTOM_FEATURE FMT_HEADER_ONLY)"
+        ));
+    }
+
+    #[test]
+    fn prebuilt_custom_configurable_defines_rendered_without_deps_module() {
+        let mut custom = custom_pkg(
+            "prebuilt_demo",
+            CustomDep {
+                integration: CustomIntegration::Prebuilt,
+                libs: vec!["demo".to_string()],
+                defines: vec!["FIXED_DEFINE".to_string()],
+                ..Default::default()
+            },
+        );
+        custom.defines = vec!["SELECTED_DEFINE=2".to_string()];
+        let cfg = cfg_with(vec![custom], vec!["prebuilt_demo"]);
+        let cmake = file(&cfg, "CMakeLists.txt");
+        assert!(cmake.contains("target_compile_definitions(demo PRIVATE FIXED_DEFINE)"));
+        assert!(cmake.contains("target_compile_definitions(demo PRIVATE SELECTED_DEFINE=2)"));
     }
 
     #[test]

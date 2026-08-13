@@ -244,7 +244,7 @@ fn confirm_save_before_back() -> Result<bool> {
         .map_err(Into::into)
 }
 
-/// custom 包层：Space 勾选，→ 查看规则摘要，Enter 确认选择，← 返回。
+/// custom 包层：Space 勾选，→ 查看规则摘要并配置宏，Enter 确认选择，← 返回。
 fn select_custom_packages(packages: &mut Vec<Package>) -> Result<()> {
     let rules = crate::repo::discover()?;
     if rules.is_empty() {
@@ -255,21 +255,25 @@ fn select_custom_packages(packages: &mut Vec<Package>) -> Result<()> {
         .iter()
         .map(|(_, r)| rule_label(&r.name, r.description.as_ref()))
         .collect();
-    let mut states: Vec<bool> = rules
+    let mut configs: Vec<Option<Package>> = rules
         .iter()
         .map(|(_, rule)| {
             packages
                 .iter()
-                .any(|p| p.source == PkgSource::Custom && p.name == rule.name)
+                .find(|p| p.source == PkgSource::Custom && p.name == rule.name)
+                .cloned()
         })
         .collect();
+    let mut states: Vec<bool> = configs.iter().map(Option::is_some).collect();
     let initial_states = states.clone();
+    let mut config_changed = false;
     let mut cur = 0usize;
     loop {
         match crate::ui::multi_select("选择 custom 包", &items, &mut states, &mut cur)? {
             crate::ui::ListAction::Cancel => return Ok(()),
             crate::ui::ListAction::Back => {
-                if states == initial_states || !confirm_save_before_back()? {
+                let changed = states != initial_states || config_changed;
+                if !changed || !confirm_save_before_back()? {
                     return Ok(());
                 }
             }
@@ -287,6 +291,13 @@ fn select_custom_packages(packages: &mut Vec<Package>) -> Result<()> {
                     format!("版本: {}", rule.version.as_deref().unwrap_or("?")),
                 ];
                 crate::ui::info_screen(&rule.name, &info)?;
+                let mut pkg = configs[i]
+                    .clone()
+                    .unwrap_or_else(|| package_from_rule(rule));
+                configure_defines(&mut pkg, &rule.define_options)?;
+                configs[i] = Some(pkg);
+                states[i] = true;
+                config_changed = true;
                 continue;
             }
             crate::ui::ListAction::Confirm => {}
@@ -294,15 +305,20 @@ fn select_custom_packages(packages: &mut Vec<Package>) -> Result<()> {
         let selected = rules
             .iter()
             .zip(&states)
-            .filter(|(_, on)| **on)
-            .map(|((_, rule), _)| package_from_rule(rule))
+            .enumerate()
+            .filter(|(_, (_, on))| **on)
+            .map(|(i, ((_, rule), _))| {
+                configs[i]
+                    .clone()
+                    .unwrap_or_else(|| package_from_rule(rule))
+            })
             .collect::<Vec<_>>();
         replace_source_packages(packages, PkgSource::Custom, selected);
         return Ok(());
     }
 }
 
-/// vcpkg 包层：Space 勾选，→ 配置（REQUIRED + features 勾选），Enter 确认添加，← 返回。
+/// vcpkg 包层：Space 勾选，→ 配置（REQUIRED + features + 宏），Enter 确认添加，← 返回。
 fn select_vcpkg_packages(packages: &mut Vec<Package>) -> Result<()> {
     let rules = crate::repo::discover_vcpkg()?;
     if rules.is_empty() {
@@ -381,6 +397,7 @@ fn select_vcpkg_packages(packages: &mut Vec<Package>) -> Result<()> {
                         }
                     }
                 }
+                configure_defines(&mut pkg, &rule.defines)?;
                 configs[i] = Some(pkg);
                 states[i] = true;
                 config_changed = true;
@@ -490,7 +507,13 @@ fn configure_system_package(
             pkg.version = Some(v);
         }
     }
-    for spec in &rule.defines {
+    configure_defines(&mut pkg, &rule.defines)?;
+    Ok(pkg)
+}
+
+/// 将一组规则宏应用到已有 Package，供 custom/vcpkg/system 共用。
+fn configure_defines(pkg: &mut Package, specs: &[crate::repo::DefineSpec]) -> Result<()> {
+    for spec in specs {
         match spec.kind {
             crate::repo::DefineKind::Bool => {
                 let prompt = match spec.description.as_deref() {
@@ -534,7 +557,15 @@ fn configure_system_package(
             }
         }
     }
-    Ok(pkg)
+    Ok(())
+}
+
+fn default_defines(specs: &[crate::repo::DefineSpec]) -> Vec<String> {
+    specs
+        .iter()
+        .filter(|spec| spec.kind == crate::repo::DefineKind::Bool && spec.default)
+        .map(|spec| spec.name.clone())
+        .collect()
 }
 
 #[cfg(test)]
@@ -563,13 +594,6 @@ fn default_system_package(name: &str) -> Package {
 /// 全部来自中心仓库规则表，生成侧不再硬编码。
 /// 宏取规则默认值：bool 宏 default=true 时带上；string 宏留给交互输入。
 pub(crate) fn package_from_system_rule(rule: &crate::repo::SystemRule) -> Package {
-    let mut defines: Vec<String> = Vec::new();
-    for spec in &rule.defines {
-        match spec.kind {
-            crate::repo::DefineKind::Bool if spec.default => defines.push(spec.name.clone()),
-            _ => {}
-        }
-    }
     Package {
         name: rule.name.clone(),
         components: rule.components.clone(),
@@ -584,7 +608,7 @@ pub(crate) fn package_from_system_rule(rule: &crate::repo::SystemRule) -> Packag
         config: rule.config,
         links: rule.links.clone(),
         c_links: rule.c_links.clone(),
-        defines,
+        defines: default_defines(&rule.defines),
         version_min: None,
         baseline: None,
     }
@@ -605,7 +629,7 @@ pub(crate) fn package_from_vcpkg_rule(rule: &crate::repo::VcpkgRule) -> Package 
         config: false,
         links: vec![],
         c_links: vec![],
-        defines: vec![],
+        defines: default_defines(&rule.defines),
         version_min: rule.version_min.clone(),
         baseline: rule.baseline.clone(),
     }
@@ -640,7 +664,7 @@ pub(crate) fn package_from_rule(rule: &crate::repo::CustomRule) -> Package {
         config: false,
         links: vec![],
         c_links: vec![],
-        defines: vec![],
+        defines: default_defines(&rule.define_options),
         version_min: None,
         baseline: None,
     }
@@ -1245,6 +1269,34 @@ add_executable(test_smoke tests/test.cpp)
         let pkg = package_from_system_rule(&rule);
         // bool 宏按 default 带上，string 宏留给交互输入
         assert_eq!(pkg.defines, vec!["SDL_MAIN_HANDLED".to_string()]);
+    }
+
+    #[test]
+    fn default_defines_are_shared_by_all_package_sources() {
+        let specs = vec![
+            crate::repo::DefineSpec {
+                name: "FEATURE_ON".to_string(),
+                description: None,
+                kind: crate::repo::DefineKind::Bool,
+                default: true,
+                hint: None,
+            },
+            crate::repo::DefineSpec {
+                name: "FEATURE_OFF".to_string(),
+                description: None,
+                kind: crate::repo::DefineKind::Bool,
+                default: false,
+                hint: None,
+            },
+            crate::repo::DefineSpec {
+                name: "FEATURE_LEVEL".to_string(),
+                description: None,
+                kind: crate::repo::DefineKind::String,
+                default: false,
+                hint: Some("2".to_string()),
+            },
+        ];
+        assert_eq!(default_defines(&specs), vec!["FEATURE_ON"]);
     }
 
     #[test]
