@@ -1,9 +1,7 @@
 use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
 
-use crate::config::{
-    Config, CustomIntegration, Package, PkgSource, Target, TargetKind, Toolchain,
-};
+use crate::config::{Config, CustomIntegration, Package, PkgSource, Target, TargetKind, Toolchain};
 
 pub(crate) fn is_system(pk: &Package) -> bool {
     pk.source == PkgSource::System
@@ -302,11 +300,7 @@ fn render_target(t: &Target, cfg: &Config) -> String {
                             links.push(dep.target.clone().unwrap_or_else(|| pk.name.clone()));
                         }
                     } else {
-                        links.push(format!(
-                            "{}::{}",
-                            pk.name,
-                            pk.link_name.clone().unwrap_or_else(|| pk.name.clone())
-                        ));
+                        links.extend(system_link_targets(pk, &cfg.project.languages));
                     }
                 }
                 None => links.push(format!("{name}::{name}")),
@@ -334,8 +328,19 @@ pub(crate) fn custom_dep_block(pk: &Package) -> String {
     };
     match dep.integration {
         CustomIntegration::AddSubdirectory => {
-            let subdir = dep.subdir.as_deref().unwrap_or(".");
-            format!("add_subdirectory(third_party/{}/{subdir})\n", pk.name)
+            let dir = match dep.subdir.as_deref().filter(|s| !s.is_empty() && *s != ".") {
+                Some(sub) => format!("third_party/{}/{sub}", pk.name),
+                None => format!("third_party/{}", pk.name),
+            };
+            let mut line = format!("add_subdirectory({dir}");
+            if dep.exclude_from_all {
+                line.push_str(" EXCLUDE_FROM_ALL");
+            }
+            if dep.system {
+                line.push_str(" SYSTEM");
+            }
+            line.push_str(")\n");
+            line
         }
         CustomIntegration::FetchContent => {
             let mut s = String::new();
@@ -343,17 +348,28 @@ pub(crate) fn custom_dep_block(pk: &Package) -> String {
                 return format!("# fetchcontent 包 {} 未声明 url，跳过\n", pk.name);
             };
             s.push_str("include(FetchContent)\n");
-            if dep.version.is_none() {
-                s.push_str(&format!(
-                    "# 提示: {} 未声明 version，GIT_TAG 使用 main\n",
-                    pk.name
-                ));
+            let mut declare = format!("FetchContent_Declare({} GIT_REPOSITORY {url}", pk.name);
+            match dep.version.as_deref().filter(|v| !v.is_empty()) {
+                Some(tag) => declare.push_str(&format!(" GIT_TAG \"{tag}\"")),
+                None => {
+                    s.push_str(&format!(
+                        "# 提示: {} 未声明 version，GIT_TAG 使用 main\n",
+                        pk.name
+                    ));
+                    declare.push_str(" GIT_TAG \"main\"");
+                }
             }
-            let tag = dep.version.as_deref().unwrap_or("main");
-            s.push_str(&format!(
-                "FetchContent_Declare({} GIT_REPOSITORY {url} GIT_TAG \"{tag}\")\n",
-                pk.name
-            ));
+            if dep.shallow {
+                declare.push_str(" GIT_SHALLOW TRUE");
+            }
+            if let Some(hash) = dep.url_sha256.as_deref().filter(|h| !h.trim().is_empty()) {
+                declare.push_str(&format!(" URL_HASH SHA256={hash}"));
+            }
+            if let Some(sub) = dep.subdir.as_deref().filter(|s| !s.is_empty() && *s != ".") {
+                declare.push_str(&format!(" SOURCE_SUBDIR {sub}"));
+            }
+            declare.push_str(")\n");
+            s.push_str(&declare);
             s.push_str(&format!("FetchContent_MakeAvailable({})\n", pk.name));
             s
         }
@@ -379,6 +395,12 @@ pub(crate) fn prebuilt_lines(target_name: &str, pk: &Package) -> String {
             "target_include_directories({target_name} PRIVATE {path})\n"
         ));
     }
+    if let Some(ld) = dep.lib_dir.as_deref().filter(|d| !d.is_empty()) {
+        let path = format!("third_party/{pkg_name}/{ld}");
+        s.push_str(&format!(
+            "target_link_directories({target_name} PRIVATE {path})\n"
+        ));
+    }
     if !dep.libs.is_empty() {
         s.push_str(&format!(
             "target_link_libraries({target_name} PRIVATE {})\n",
@@ -394,10 +416,17 @@ pub(crate) fn prebuilt_lines(target_name: &str, pk: &Package) -> String {
     s
 }
 
-/// 给定包列表的链接目标（非 prebuilt custom → target 或 name；system/vcpkg → name::link_name）。
-/// 包驱动：直接遍历传入的包切片，不依赖完整 Config 查表。
-pub(crate) fn all_dep_links(pkgs: &[Package]) -> Vec<String> {
-    let mut links = Vec::new();
+/// 给定包列表的链接目标，按 required 分为两组。
+/// - 非 prebuilt custom → target 或 name（始终必需：源码已拷入 third_party/）
+/// - system/vcpkg → 目录解析链接名；required=false 的进 optional 组
+pub(crate) struct DepLinks {
+    pub required: Vec<String>,
+    pub optional: Vec<String>,
+}
+
+pub(crate) fn dep_links(pkgs: &[Package], languages: &[String]) -> DepLinks {
+    let mut required = Vec::new();
+    let mut optional = Vec::new();
     for p in pkgs {
         if p.source == PkgSource::Custom {
             let Some(dep) = p.custom.as_ref() else {
@@ -406,20 +435,66 @@ pub(crate) fn all_dep_links(pkgs: &[Package]) -> Vec<String> {
             if dep.integration == CustomIntegration::Prebuilt {
                 continue;
             }
-            links.push(dep.target.clone().unwrap_or_else(|| p.name.clone()));
+            required.push(dep.target.clone().unwrap_or_else(|| p.name.clone()));
+            continue;
+        }
+        let links = system_link_targets(p, languages);
+        if p.required {
+            required.extend(links);
         } else {
-            links.push(format!(
-                "{}::{}",
-                p.name,
-                p.link_name.clone().unwrap_or_else(|| p.name.clone())
-            ));
+            optional.extend(links);
         }
     }
-    links
+    DepLinks { required, optional }
+}
+
+/// 可选依赖的链接行：find_package 不带 REQUIRED 时 target 可能不存在，用 if(TARGET) 守卫。
+pub(crate) fn optional_link_lines(links: &[String]) -> String {
+    let mut s = String::new();
+    for l in links {
+        s.push_str(&format!(
+            "if(TARGET {l})\n    target_link_libraries(${{target}} PRIVATE {l})\nendif()\n"
+        ));
+    }
+    s
+}
+
+/// system 包按工程语言解析链接 target（规则表来自中心仓库，生成时只读 Package）：
+/// - CXX 工程（或缺省）用 links；C 工程用 c_links（空则回退 links）；C+CXX 混合取并集
+/// - 显式 link_name 覆盖
+/// - links 为空回退 `<name>::<name>`
+pub(crate) fn system_link_targets(p: &Package, languages: &[String]) -> Vec<String> {
+    if p.link_name.is_some() {
+        return vec![format!("{}::{}", p.name, p.link_name.as_deref().unwrap())];
+    }
+    let has_c = languages.iter().any(|l| l == "C");
+    let has_cxx = languages.iter().any(|l| l == "CXX");
+    let mut out = Vec::new();
+    if has_cxx || !has_c {
+        out.extend(p.links.iter().cloned());
+    }
+    if has_c {
+        if p.c_links.is_empty() {
+            out.extend(p.links.iter().cloned());
+        } else {
+            out.extend(p.c_links.iter().cloned());
+        }
+    }
+    out.dedup();
+    if out.is_empty() {
+        out.push(format!("{}::{}", p.name, p.name));
+    }
+    out
 }
 
 pub(crate) fn find_package_line(pk: &Package) -> String {
     let mut line = format!("find_package({}", pk.name);
+    if let Some(v) = pk.version.as_deref().filter(|v| !v.trim().is_empty()) {
+        line.push_str(&format!(" {v}"));
+    }
+    if pk.config {
+        line.push_str(" CONFIG");
+    }
     if !pk.components.is_empty() {
         line.push_str(" COMPONENTS ");
         line.push_str(&pk.components.join(" "));
@@ -431,31 +506,54 @@ pub(crate) fn find_package_line(pk: &Package) -> String {
     line
 }
 
-/// vcpkg 包在 CMake 中的 find_package 行（port 缺省用包名，CONFIG 模式）。
+/// vcpkg 包在 CMake 中的 find_package 行（port 缺省用包名，CONFIG 模式，可选版本约束）。
 pub(crate) fn vcpkg_find_package_line(pk: &Package) -> String {
     let port = pk.port.as_deref().unwrap_or(&pk.name);
-    format!("find_package({port} CONFIG REQUIRED)\n")
+    let mut line = format!("find_package({port}");
+    if let Some(v) = pk.version.as_deref().filter(|v| !v.trim().is_empty()) {
+        line.push_str(&format!(" {v}"));
+    }
+    line.push_str(" CONFIG");
+    if pk.required {
+        line.push_str(" REQUIRED");
+    }
+    line.push_str(")\n");
+    line
 }
 
-/// vcpkg manifest（vcpkg.json）：顶层仅 dependencies，每项只输出 name（port 缺省用包名）。
+/// vcpkg manifest（vcpkg.json）：顶层 dependencies + 可选 builtin-baseline；
+/// 每项输出 name（port 缺省用包名）、可选 features 与 "version>=" 约束。
 fn render_vcpkg_json(cfg: &Config) -> Result<String> {
-    let deps: Vec<serde_json::Value> = cfg
+    let vcpkg_pkgs: Vec<&Package> = cfg
         .packages
         .iter()
         .filter(|p| p.source == PkgSource::Vcpkg)
+        .collect();
+    let deps: Vec<serde_json::Value> = vcpkg_pkgs
+        .iter()
         .map(|p| {
             let name = p.port.clone().unwrap_or_else(|| p.name.clone());
-            if p.features.is_empty() {
-                serde_json::json!({ "name": name })
-            } else {
-                serde_json::json!({ "name": name, "features": p.features })
+            let mut obj = serde_json::Map::new();
+            obj.insert("name".to_string(), serde_json::json!(name));
+            if !p.features.is_empty() {
+                obj.insert("features".to_string(), serde_json::json!(p.features));
             }
+            if let Some(v) = p.version_min.as_deref().filter(|v| !v.trim().is_empty()) {
+                obj.insert("version>=".to_string(), serde_json::json!(v));
+            }
+            serde_json::Value::Object(obj)
         })
         .collect();
-    let doc = serde_json::json!({
-        "dependencies": deps,
-    });
-    serde_json::to_string_pretty(&doc).map_err(Into::into)
+    let mut doc = serde_json::Map::new();
+    if let Some(base) = vcpkg_pkgs
+        .iter()
+        .find_map(|p| p.baseline.as_deref())
+        .filter(|b| !b.trim().is_empty())
+    {
+        doc.insert("builtin-baseline".to_string(), serde_json::json!(base));
+    }
+    doc.insert("dependencies".to_string(), serde_json::json!(deps));
+    serde_json::to_string_pretty(&serde_json::Value::Object(doc)).map_err(Into::into)
 }
 
 /// 按 (vcpkg, toolchain) 组合生成 cacheVariables 中的工具链相关变量：
@@ -703,6 +801,13 @@ mod tests {
             port: None,
             features: vec![],
             triplet: None,
+            version: None,
+            config: false,
+            links: vec![],
+            c_links: vec![],
+            defines: vec![],
+            version_min: None,
+            baseline: None,
         }
     }
 
@@ -730,6 +835,13 @@ mod tests {
             port: Some(name.to_string()),
             features: vec![],
             triplet: None,
+            version: None,
+            config: false,
+            links: vec![],
+            c_links: vec![],
+            defines: vec![],
+            version_min: None,
+            baseline: None,
         }
     }
 
@@ -757,7 +869,7 @@ mod tests {
             vec!["zlib"],
         );
         let text = cmake(&cfg);
-        assert!(text.contains("add_subdirectory(third_party/zlib/.)"));
+        assert!(text.contains("add_subdirectory(third_party/zlib)"));
         assert!(text.contains("target_link_libraries(demo PRIVATE zlibstatic)"));
         assert!(!text.contains("find_package(zlib"));
     }
@@ -858,9 +970,7 @@ mod tests {
         let text = cmake(&cfg);
         assert!(!text.contains("add_subdirectory(third_party/sdl"));
         assert!(!text.contains("FetchContent"));
-        assert!(text.contains(
-            "target_include_directories(demo PRIVATE third_party/sdl/include)"
-        ));
+        assert!(text.contains("target_include_directories(demo PRIVATE third_party/sdl/include)"));
         assert!(text.contains("target_link_libraries(demo PRIVATE SDL2 SDL2main)"));
         assert!(text.contains("target_compile_definitions(demo PRIVATE SDL_MAIN_HANDLED)"));
     }
@@ -887,13 +997,20 @@ mod tests {
                     port: None,
                     features: vec![],
                     triplet: None,
+                    version: None,
+                    config: false,
+                    links: vec![],
+                    c_links: vec![],
+                    defines: vec![],
+                    version_min: None,
+                    baseline: None,
                 },
             ],
             vec!["zlib", "Threads"],
         );
         let text = cmake(&cfg);
         assert!(text.contains("find_package(Threads REQUIRED)"));
-        assert!(text.contains("add_subdirectory(third_party/zlib/.)"));
+        assert!(text.contains("add_subdirectory(third_party/zlib)"));
         assert!(text.contains("target_link_libraries(demo PRIVATE zlibstatic Threads::Threads)"));
     }
 
@@ -954,11 +1071,13 @@ mod tests {
             assert_eq!(vars["CMAKE_BUILD_TYPE"], expect);
             assert!(vars.get("CMAKE_TOOLCHAIN_FILE").is_none());
         }
-        assert!(v["configurePresets"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|p| p["name"] != "default"));
+        assert!(
+            v["configurePresets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|p| p["name"] != "default")
+        );
         assert_build_presets(&v);
     }
 
@@ -992,11 +1111,13 @@ mod tests {
             assert_eq!(vars["CMAKE_BUILD_TYPE"], expect);
             assert!(vars.get("VCPKG_CHAINLOAD_TOOLCHAIN_FILE").is_none());
         }
-        assert!(v["configurePresets"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|p| p["name"] != "default"));
+        assert!(
+            v["configurePresets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|p| p["name"] != "default")
+        );
     }
 
     #[test]
@@ -1012,13 +1133,26 @@ mod tests {
                 port: None,
                 features: vec![],
                 triplet: None,
+                version: None,
+                config: false,
+                links: vec![],
+                c_links: vec![],
+                defines: vec![],
+                version_min: None,
+                baseline: None,
             }],
             vec!["Threads"],
         );
         let files = generate(&cfg, &PathBuf::from("/tmp/cmt-test-out")).unwrap();
-        assert!(!files.iter().any(|(p, _)| p.as_path() == Path::new("vcpkg.json")));
         assert!(
-            files.iter().any(|(p, _)| p.as_path() == Path::new("CMakePresets.json"))
+            !files
+                .iter()
+                .any(|(p, _)| p.as_path() == Path::new("vcpkg.json"))
+        );
+        assert!(
+            files
+                .iter()
+                .any(|(p, _)| p.as_path() == Path::new("CMakePresets.json"))
         );
 
         let presets = file(&cfg, "CMakePresets.json");
@@ -1045,7 +1179,10 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&presets).unwrap();
 
         let base_vars = &preset(&v, "base")["cacheVariables"];
-        assert_eq!(base_vars["CMAKE_TOOLCHAIN_FILE"], "${sourceDir}/cmake/toolchain.cmake");
+        assert_eq!(
+            base_vars["CMAKE_TOOLCHAIN_FILE"],
+            "${sourceDir}/cmake/toolchain.cmake"
+        );
         assert!(base_vars.get("VCPKG_CHAINLOAD_TOOLCHAIN_FILE").is_none());
         for (bt, expect) in [("debug", "Debug"), ("release", "Release")] {
             let p = preset(&v, bt);
@@ -1075,6 +1212,22 @@ mod tests {
             port: None,
             features: vec![],
             triplet: None,
+            version: None,
+            config: false,
+            links: vec![],
+            c_links: vec![],
+            defines: vec![],
+            version_min: None,
+            baseline: None,
+        }
+    }
+
+    /// 带链接 target 的 system 包（模拟中心仓库规则解析结果）。
+    fn sys_pkg_linked(name: &str, links: &[&str], c_links: &[&str]) -> Package {
+        Package {
+            links: links.iter().map(|s| s.to_string()).collect(),
+            c_links: c_links.iter().map(|s| s.to_string()).collect(),
+            ..system_pkg(name)
         }
     }
 
@@ -1115,7 +1268,7 @@ mod tests {
         assert!(deps.contains("        # ---------- system ----------"));
         assert!(deps.contains("        find_package(Threads REQUIRED)"));
         assert!(deps.contains("        # ---------- custom ----------"));
-        assert!(deps.contains("        add_subdirectory(third_party/zlib/.)"));
+        assert!(deps.contains("        add_subdirectory(third_party/zlib)"));
         assert!(deps.contains("        # ---------- vcpkg ----------"));
         assert!(deps.contains("        find_package(fmt CONFIG REQUIRED)"));
         assert!(deps.contains("# ---------- target 依赖配置 ----------"));
@@ -1148,10 +1301,226 @@ mod tests {
         assert!(!text.contains("third_party/eigen"));
 
         let deps = file(&cfg, "cmake/deps.cmake");
-        assert!(deps.contains(
-            "target_include_directories(${target} PRIVATE third_party/eigen/include)"
-        ));
+        assert!(
+            deps.contains(
+                "target_include_directories(${target} PRIVATE third_party/eigen/include)"
+            )
+        );
         assert!(deps.contains("target_link_libraries(${target} PRIVATE Threads::Threads)"));
+    }
+
+    #[test]
+    fn system_package_default_link_targets() {
+        let langs = vec!["CXX".to_string()];
+        let links = dep_links(
+            &[
+                sys_pkg_linked("OpenMP", &["OpenMP::OpenMP_CXX"], &["OpenMP::OpenMP_C"]),
+                sys_pkg_linked("Boost", &["Boost::headers"], &[]),
+                sys_pkg_linked("Threads", &["Threads::Threads"], &[]),
+                sys_pkg_linked("ZLIB", &["ZLIB::ZLIB"], &[]),
+            ],
+            &langs,
+        );
+        assert_eq!(
+            links.required,
+            vec![
+                "OpenMP::OpenMP_CXX".to_string(),
+                "Boost::headers".to_string(),
+                "Threads::Threads".to_string(),
+                "ZLIB::ZLIB".to_string(),
+            ]
+        );
+        assert!(links.optional.is_empty());
+    }
+
+    #[test]
+    fn system_package_rule_links_and_fallback() {
+        let langs = vec!["CXX".to_string()];
+        let links = dep_links(
+            &[
+                sys_pkg_linked("glfw3", &["glfw"], &[]),
+                sys_pkg_linked("OpenSSL", &["OpenSSL::SSL", "OpenSSL::Crypto"], &[]),
+                system_pkg("Eigen3"), // links 为空 → 回退 name::name
+            ],
+            &langs,
+        );
+        assert_eq!(
+            links.required,
+            vec![
+                "glfw".to_string(),
+                "OpenSSL::SSL".to_string(),
+                "OpenSSL::Crypto".to_string(),
+                "Eigen3::Eigen3".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn openmp_c_only_project_links_c_target() {
+        let mut cfg = cfg_with_modules(
+            vec![sys_pkg_linked(
+                "OpenMP",
+                &["OpenMP::OpenMP_CXX"],
+                &["OpenMP::OpenMP_C"],
+            )],
+            vec!["OpenMP"],
+            vec!["deps"],
+        );
+        cfg.project.languages = vec!["C".to_string()];
+        let deps = file(&cfg, "cmake/deps.cmake");
+        assert!(deps.contains("target_link_libraries(${target} PRIVATE OpenMP::OpenMP_C)"));
+        assert!(!deps.contains("OpenMP_CXX"));
+    }
+
+    #[test]
+    fn deps_module_openmp_links_lang_target() {
+        let cfg = cfg_with_modules(
+            vec![sys_pkg_linked(
+                "OpenMP",
+                &["OpenMP::OpenMP_CXX"],
+                &["OpenMP::OpenMP_C"],
+            )],
+            vec!["OpenMP"],
+            vec!["deps"],
+        );
+        let deps = file(&cfg, "cmake/deps.cmake");
+        assert!(deps.contains("target_link_libraries(${target} PRIVATE OpenMP::OpenMP_CXX)"));
+        assert!(!deps.contains("OpenMP::OpenMP "));
+    }
+
+    #[test]
+    fn optional_system_package_guarded_link() {
+        let mut pkg = sys_pkg_linked("CURL", &["CURL::libcurl"], &[]);
+        pkg.required = false;
+        let cfg = cfg_with_modules(vec![pkg], vec!["CURL"], vec!["deps"]);
+        let deps = file(&cfg, "cmake/deps.cmake");
+        assert!(deps.contains("find_package(CURL)\n"));
+        assert!(!deps.contains("find_package(CURL REQUIRED)"));
+        assert!(deps.contains(
+            "if(TARGET CURL::libcurl)\n        target_link_libraries(${target} PRIVATE CURL::libcurl)\n    endif()"
+        ));
+    }
+
+    #[test]
+    fn system_package_defines_rendered() {
+        let mut sdl = Package {
+            links: vec!["SDL2::SDL2".to_string()],
+            defines: vec![
+                "SDL_MAIN_HANDLED".to_string(),
+                "SDL_ASSERT_LEVEL=2".to_string(),
+            ],
+            ..system_pkg("SDL2")
+        };
+        sdl.version = Some("2.0".to_string());
+        let cfg = cfg_with_modules(vec![sdl], vec!["SDL2"], vec!["deps"]);
+        let deps = file(&cfg, "cmake/deps.cmake");
+        assert!(deps.contains(
+            "target_compile_definitions(${target} PRIVATE SDL_MAIN_HANDLED SDL_ASSERT_LEVEL=2)"
+        ));
+        assert!(deps.contains("find_package(SDL2 2.0 REQUIRED)"));
+        assert!(deps.contains("target_link_libraries(${target} PRIVATE SDL2::SDL2)"));
+    }
+
+    #[test]
+    fn config_package_with_version_and_components() {
+        let mut pkg = Package {
+            components: vec!["Core".to_string(), "Widgets".to_string()],
+            links: vec!["Qt6::Core".to_string(), "Qt6::Widgets".to_string()],
+            config: true,
+            ..system_pkg("Qt6")
+        };
+        pkg.version = Some("6.5".to_string());
+        let cfg = cfg_with_modules(vec![pkg], vec!["Qt6"], vec!["deps"]);
+        let deps = file(&cfg, "cmake/deps.cmake");
+        assert!(deps.contains("find_package(Qt6 6.5 CONFIG COMPONENTS Core Widgets REQUIRED)"));
+        assert!(deps.contains("target_link_libraries(${target} PRIVATE Qt6::Core Qt6::Widgets)"));
+    }
+
+    #[test]
+    fn fetchcontent_declare_with_hash_and_shallow() {
+        let cfg = cfg_with(
+            vec![custom_pkg(
+                "fmt",
+                CustomDep {
+                    integration: CustomIntegration::FetchContent,
+                    url: Some("https://github.com/fmtlib/fmt".to_string()),
+                    url_sha256: Some("a".repeat(64)),
+                    version: Some("10.2.1".to_string()),
+                    shallow: true,
+                    target: Some("fmt".to_string()),
+                    ..Default::default()
+                },
+            )],
+            vec!["fmt"],
+        );
+        let text = cmake(&cfg);
+        assert!(text.contains(
+            &format!(
+                "FetchContent_Declare(fmt GIT_REPOSITORY https://github.com/fmtlib/fmt GIT_TAG \"10.2.1\" GIT_SHALLOW TRUE URL_HASH SHA256={})\n",
+                "a".repeat(64)
+            )
+        ));
+    }
+
+    #[test]
+    fn add_subdirectory_exclude_from_all_system() {
+        let cfg = cfg_with(
+            vec![custom_pkg(
+                "zlib",
+                CustomDep {
+                    integration: CustomIntegration::AddSubdirectory,
+                    target: Some("zlibstatic".to_string()),
+                    exclude_from_all: true,
+                    system: true,
+                    ..Default::default()
+                },
+            )],
+            vec!["zlib"],
+        );
+        let text = cmake(&cfg);
+        assert!(text.contains("add_subdirectory(third_party/zlib EXCLUDE_FROM_ALL SYSTEM)"));
+    }
+
+    #[test]
+    fn prebuilt_lib_dir_link_directories() {
+        let cfg = cfg_with_modules(
+            vec![
+                system_pkg("Threads"),
+                custom_pkg(
+                    "sdl",
+                    CustomDep {
+                        integration: CustomIntegration::Prebuilt,
+                        include_dir: Some("include".to_string()),
+                        lib_dir: Some("lib".to_string()),
+                        libs: vec!["SDL2".to_string()],
+                        ..Default::default()
+                    },
+                ),
+            ],
+            vec!["Threads", "sdl"],
+            vec!["deps"],
+        );
+        let deps = file(&cfg, "cmake/deps.cmake");
+        assert!(deps.contains("target_link_directories(${target} PRIVATE third_party/sdl/lib)"));
+        assert!(deps.contains("target_link_libraries(${target} PRIVATE SDL2)"));
+    }
+
+    #[test]
+    fn vcpkg_manifest_version_min_and_baseline() {
+        let mut pkg = vcpkg_pkg("fmt");
+        pkg.features = vec!["unicode".to_string()];
+        pkg.version_min = Some("10.2.1".to_string());
+        pkg.baseline = Some("f7423ee180c4b7f40d43402c2feb3859161ef625".to_string());
+        let cfg = cfg_with_modules(vec![pkg], vec!["fmt"], vec!["deps"]);
+        let vj = file(&cfg, "vcpkg.json");
+        let v: serde_json::Value = serde_json::from_str(&vj).unwrap();
+        assert_eq!(
+            v["builtin-baseline"].as_str().unwrap(),
+            "f7423ee180c4b7f40d43402c2feb3859161ef625"
+        );
+        assert_eq!(v["dependencies"][0]["name"], "fmt");
+        assert_eq!(v["dependencies"][0]["version>="], "10.2.1");
+        assert_eq!(v["dependencies"][0]["features"][0], "unicode");
     }
 
     #[test]
@@ -1189,7 +1558,11 @@ mod tests {
             vec!["deps"],
         );
         let files = generate(&cfg, &PathBuf::from("/tmp/cmt-test-out")).unwrap();
-        assert!(!files.iter().any(|(p, _)| p.as_path() == Path::new("cmake/deps.cmake")));
+        assert!(
+            !files
+                .iter()
+                .any(|(p, _)| p.as_path() == Path::new("cmake/deps.cmake"))
+        );
         let text = cmake(&cfg);
         assert!(!text.contains("include(cmake/deps.cmake)"));
     }
@@ -1198,7 +1571,11 @@ mod tests {
     fn deps_module_no_packages_inactive() {
         let cfg = cfg_with_modules(vec![], vec![], vec!["deps"]);
         let files = generate(&cfg, &PathBuf::from("/tmp/cmt-test-out")).unwrap();
-        assert!(!files.iter().any(|(p, _)| p.as_path() == Path::new("cmake/deps.cmake")));
+        assert!(
+            !files
+                .iter()
+                .any(|(p, _)| p.as_path() == Path::new("cmake/deps.cmake"))
+        );
         let text = cmake(&cfg);
         assert!(!text.contains("include(cmake/deps.cmake)"));
     }

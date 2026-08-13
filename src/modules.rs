@@ -1,7 +1,7 @@
 use crate::config::{Config, CustomIntegration, Package, PkgSource};
 use crate::generate::{
-    all_dep_links, custom_dep_block, deps_module_active, find_package_line, is_system,
-    prebuilt_lines, vcpkg_find_package_line,
+    custom_dep_block, dep_links, deps_module_active, find_package_line, is_system,
+    optional_link_lines, prebuilt_lines, vcpkg_find_package_line,
 };
 
 pub fn filename(name: &str) -> &'static str {
@@ -34,7 +34,10 @@ pub fn content(name: &str, cfg: &Config) -> Option<String> {
             );
             s.push_str(&render_deps_globals_block(&cfg.packages));
             s.push_str("    endif()\n\n");
-            s.push_str(&render_deps_target_block(&cfg.packages));
+            s.push_str(&render_deps_target_block(
+                &cfg.packages,
+                &cfg.project.languages,
+            ));
             s.push_str("endfunction()\n");
             Some(s)
         }
@@ -82,7 +85,10 @@ pub(crate) fn render_deps_globals_block(pkgs: &[Package]) -> String {
         s.push('\n');
     }
 
-    let custom_pkgs: Vec<&Package> = pkgs.iter().filter(|p| p.source == PkgSource::Custom).collect();
+    let custom_pkgs: Vec<&Package> = pkgs
+        .iter()
+        .filter(|p| p.source == PkgSource::Custom)
+        .collect();
     if !custom_pkgs.is_empty() {
         s.push_str("        # ---------- custom ----------\n");
         for pk in &custom_pkgs {
@@ -91,7 +97,10 @@ pub(crate) fn render_deps_globals_block(pkgs: &[Package]) -> String {
         s.push('\n');
     }
 
-    let vcpkg_pkgs: Vec<&Package> = pkgs.iter().filter(|p| p.source == PkgSource::Vcpkg).collect();
+    let vcpkg_pkgs: Vec<&Package> = pkgs
+        .iter()
+        .filter(|p| p.source == PkgSource::Vcpkg)
+        .collect();
     if !vcpkg_pkgs.is_empty() {
         s.push_str("        # ---------- vcpkg ----------\n");
         for pk in &vcpkg_pkgs {
@@ -103,8 +112,8 @@ pub(crate) fn render_deps_globals_block(pkgs: &[Package]) -> String {
 }
 
 /// 渲染 cmt_setup_deps 函数内的 target 依赖配置段（4 空格缩进）。
-/// 包驱动：prebuilt 包的 include/lib/define 行 + 一条 target_link_libraries。
-pub(crate) fn render_deps_target_block(pkgs: &[Package]) -> String {
+/// 包驱动：prebuilt 包的 include/lib/define 行 + 必需链接一行 + 可选链接 if(TARGET) 守卫。
+pub(crate) fn render_deps_target_block(pkgs: &[Package], languages: &[String]) -> String {
     let prebuilt_body: String = pkgs
         .iter()
         .filter(|p| {
@@ -116,19 +125,38 @@ pub(crate) fn render_deps_target_block(pkgs: &[Package]) -> String {
         })
         .map(|p| prebuilt_lines("${target}", p))
         .collect();
-    let dep_links = all_dep_links(pkgs);
-    if prebuilt_body.is_empty() && dep_links.is_empty() {
+    let mut sys_defines: Vec<String> = pkgs
+        .iter()
+        .filter(|p| p.source == PkgSource::System)
+        .flat_map(|p| p.defines.iter().cloned())
+        .collect();
+    sys_defines.dedup();
+    let links = dep_links(pkgs, languages);
+    if prebuilt_body.is_empty()
+        && sys_defines.is_empty()
+        && links.required.is_empty()
+        && links.optional.is_empty()
+    {
         return String::new();
     }
     let mut s = String::from("    # ---------- target 依赖配置 ----------\n");
     if !prebuilt_body.is_empty() {
         s.push_str(&indent(&prebuilt_body));
     }
-    if !dep_links.is_empty() {
+    if !sys_defines.is_empty() {
+        s.push_str(&indent(&format!(
+            "target_compile_definitions(${{target}} PRIVATE {})\n",
+            sys_defines.join(" ")
+        )));
+    }
+    if !links.required.is_empty() {
         s.push_str(&indent(&format!(
             "target_link_libraries(${{target}} PRIVATE {})\n",
-            dep_links.join(" ")
+            links.required.join(" ")
         )));
+    }
+    if !links.optional.is_empty() {
+        s.push_str(&indent(&optional_link_lines(&links.optional)));
     }
     s
 }

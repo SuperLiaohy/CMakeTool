@@ -83,7 +83,7 @@ pub enum CustomIntegration {
 /// `fetchcontent` / `fetch_content` / `fetch-content` 等写法，统一输出
 /// `add_subdirectory` / `prebuilt` / `fetchcontent`。
 mod integration_serde {
-    use serde::{de::Error, Deserialize, Deserializer, Serializer};
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
 
     use super::CustomIntegration;
 
@@ -140,7 +140,7 @@ pub struct CustomDep {
     /// 要链接的 CMake target
     #[serde(default)]
     pub target: Option<String>,
-    /// add_subdirectory 相对路径，默认 "."
+    /// add_subdirectory 相对路径（默认 "."）；fetchcontent 时作为 SOURCE_SUBDIR
     #[serde(default)]
     pub subdir: Option<String>,
     #[serde(default)]
@@ -155,9 +155,18 @@ pub struct CustomDep {
     pub url: Option<String>,
     #[serde(default)]
     pub url_sha256: Option<String>,
-    /// 溯源用
+    /// 溯源用；fetchcontent 时作为 GIT_TAG
     #[serde(default)]
     pub version: Option<String>,
+    /// add_subdirectory 时跳过第三方库的 install/tests 等 ALL 目标
+    #[serde(default)]
+    pub exclude_from_all: bool,
+    /// add_subdirectory 时把第三方头文件标记为 SYSTEM（压制其警告）
+    #[serde(default)]
+    pub system: bool,
+    /// fetchcontent 浅克隆（GIT_SHALLOW）
+    #[serde(default)]
+    pub shallow: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -181,6 +190,28 @@ pub struct Package {
     pub features: Vec<String>,
     #[serde(default)]
     pub triplet: Option<String>,
+    /// system：find_package 最低版本（如 "4.5"）；vcpkg：find_package 版本约束
+    #[serde(default)]
+    pub version: Option<String>,
+    /// system：CONFIG 模式 find_package（对只提供 config 包的库如 fmt/Qt6 必须）
+    #[serde(default)]
+    pub config: bool,
+    /// system：默认（CXX 工程）链接 target 列表，取自中心仓库规则
+    #[serde(default)]
+    pub links: Vec<String>,
+    /// system：C 工程的链接 target 列表（如 OpenMP 的 OpenMP_C）；空则回退 links
+    #[serde(default)]
+    pub c_links: Vec<String>,
+    /// system：所选宏（映射表 defines 交互结果），bool 宏为裸名、string 宏为 NAME=value，
+    /// 渲染为 target_compile_definitions
+    #[serde(default)]
+    pub defines: Vec<String>,
+    /// vcpkg：manifest 依赖的 "version>=" 约束
+    #[serde(default)]
+    pub version_min: Option<String>,
+    /// vcpkg：manifest 顶层 builtin-baseline（取自所选 vcpkg 包规则）
+    #[serde(default)]
+    pub baseline: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

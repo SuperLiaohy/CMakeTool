@@ -1,6 +1,6 @@
 //! 中心仓库 (catalog) 基础设施：数据目录解析、custom 规则文件解析与校验。
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -36,6 +36,77 @@ pub fn toolchains_dir() -> PathBuf {
     repo_root().join("toolchains")
 }
 
+/// system 包规则目录：<root>/system
+pub fn system_dir() -> PathBuf {
+    repo_root().join("system")
+}
+
+/// 库自带宏的声明（system 映射表内）：bool 宏交互 Confirm、string 宏交互输入值。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DefineKind {
+    /// 裸宏（定义即启用，如 SDL_MAIN_HANDLED）
+    #[default]
+    Bool,
+    /// 带值宏（如 SPDLOG_ACTIVE_LEVEL=info）
+    String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct DefineSpec {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// bool | string，缺省 bool
+    #[serde(default)]
+    pub kind: DefineKind,
+    /// bool 宏的缺省选择（Confirm 默认值）
+    #[serde(default)]
+    pub default: bool,
+    /// string 宏的输入提示（示例值，回车跳过）
+    #[serde(default)]
+    pub hint: Option<String>,
+}
+
+/// 单条 system 规则（对应 <root>/system/<pkg>/cmaketool.toml）。
+/// system 包也走中心仓库映射表：链接 target 不能想当然拼 `<name>::<name>`，
+/// 各家的真实 target（FindOpenMP 只定义 OpenMP::OpenMP_CXX、Boost 定义 Boost::headers
+/// 等）写在规则里。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SystemRule {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// 只提供 config 包的库（fmt、spdlog、Qt6 等），需要 CONFIG 模式
+    #[serde(default)]
+    pub config: bool,
+    /// 默认 COMPONENTS（Qt6 必须显式声明组件）
+    #[serde(default)]
+    pub components: Vec<String>,
+    /// 默认（CXX 工程）链接 target 列表
+    #[serde(default)]
+    pub links: Vec<String>,
+    /// C 工程的链接 target 列表（如 OpenMP 的 OpenMP_C），空则回退 links
+    #[serde(default)]
+    pub c_links: Vec<String>,
+    /// 交互式提问版本号时的默认提示（None 表示不提示）
+    #[serde(default)]
+    pub version_hint: Option<String>,
+    /// 库自带宏：选择集成时交互提问（bool Confirm / string 输入值）
+    #[serde(default)]
+    pub defines: Vec<DefineSpec>,
+}
+
+impl SystemRule {
+    /// 读取 `<dir>/cmaketool.toml` 并解析为规则。
+    pub fn load(dir: &Path) -> Result<SystemRule> {
+        let path = dir.join("cmaketool.toml");
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("读取规则文件失败: {}", path.display()))?;
+        toml::from_str(&text).with_context(|| format!("解析规则文件失败: {}", path.display()))
+    }
+}
+
 /// 单条 custom 规则（对应 <root>/custom/<pkg>/cmaketool.toml）。
 ///
 /// 相比 `config::CustomDep` 多了 name/description/min_cmake，version 放在本结构里。
@@ -66,6 +137,12 @@ pub struct CustomRule {
     pub url_sha256: Option<String>,
     #[serde(default)]
     pub min_cmake: Option<String>,
+    #[serde(default)]
+    pub exclude_from_all: bool,
+    #[serde(default)]
+    pub system: bool,
+    #[serde(default)]
+    pub shallow: bool,
 }
 
 impl CustomRule {
@@ -74,8 +151,7 @@ impl CustomRule {
         let path = dir.join("cmaketool.toml");
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("读取规则文件失败: {}", path.display()))?;
-        toml::from_str(&text)
-            .with_context(|| format!("解析规则文件失败: {}", path.display()))
+        toml::from_str(&text).with_context(|| format!("解析规则文件失败: {}", path.display()))
     }
 }
 
@@ -95,6 +171,12 @@ pub struct VcpkgRule {
     pub triplet: Option<String>,
     #[serde(default)]
     pub version: Option<String>,
+    /// manifest 依赖的 "version>=" 约束
+    #[serde(default)]
+    pub version_min: Option<String>,
+    /// manifest 顶层 builtin-baseline（锁定 vcpkg 仓库版本）
+    #[serde(default)]
+    pub baseline: Option<String>,
 }
 
 impl VcpkgRule {
@@ -103,8 +185,7 @@ impl VcpkgRule {
         let path = dir.join("cmaketool.toml");
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("读取规则文件失败: {}", path.display()))?;
-        toml::from_str(&text)
-            .with_context(|| format!("解析规则文件失败: {}", path.display()))
+        toml::from_str(&text).with_context(|| format!("解析规则文件失败: {}", path.display()))
     }
 }
 
@@ -138,8 +219,7 @@ impl ToolchainRule {
         let path = dir.join("cmaketool.toml");
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("读取规则文件失败: {}", path.display()))?;
-        toml::from_str(&text)
-            .with_context(|| format!("解析规则文件失败: {}", path.display()))
+        toml::from_str(&text).with_context(|| format!("解析规则文件失败: {}", path.display()))
     }
 }
 
@@ -205,6 +285,25 @@ fn vcpkg_package_dirs() -> Result<Vec<PathBuf>> {
 
 fn toolchain_dirs() -> Result<Vec<PathBuf>> {
     rule_dirs(&toolchains_dir())
+}
+
+fn system_package_dirs() -> Result<Vec<PathBuf>> {
+    rule_dirs(&system_dir())
+}
+
+/// 扫描中心仓库所有 system 包规则（跳过缺失 cmaketool.toml 或解析失败的目录）。
+pub fn discover_system() -> Result<Vec<(PathBuf, SystemRule)>> {
+    let mut out = Vec::new();
+    for dir in system_package_dirs()? {
+        if !dir.join("cmaketool.toml").is_file() {
+            continue;
+        }
+        match SystemRule::load(&dir) {
+            Ok(rule) => out.push((dir, rule)),
+            Err(_) => continue, // 静默跳过，validate 会报告解析失败
+        }
+    }
+    Ok(out)
 }
 
 /// 扫描中心仓库所有 custom 包规则。
@@ -310,6 +409,31 @@ pub fn validate_rules() -> Result<()> {
         }
     }
 
+    println!("== system 校验 ==");
+    let sys_dirs = system_package_dirs()?;
+    if sys_dirs.is_empty() {
+        println!("  无 system 包（仓库目录: {}）", system_dir().display());
+    } else {
+        for dir in sys_dirs {
+            match load_checked(&dir, SystemRule::load) {
+                LoadOutcome::Missing => {
+                    println!("⚠ {}: 缺少 cmaketool.toml，已跳过", dir_name(&dir));
+                }
+                LoadOutcome::ParseErr(e) => {
+                    println!("✗ {}: 规则解析失败 — {e:#}", dir_name(&dir));
+                    any_failed = true;
+                }
+                LoadOutcome::Loaded(rule) => match check_system_rule(&rule, &dir) {
+                    Ok(()) => println!("✓ {}", rule.name),
+                    Err(reason) => {
+                        println!("✗ {}: {reason}", rule.name);
+                        any_failed = true;
+                    }
+                },
+            }
+        }
+    }
+
     println!("== toolchains 校验 ==");
     let tc_dirs = toolchain_dirs()?;
     if tc_dirs.is_empty() {
@@ -369,7 +493,33 @@ fn check_vcpkg_rule(rule: &VcpkgRule, dir: &Path) -> Result<(), String> {
         return Err("name 不能为空".to_string());
     }
     if rule.name != dir_name(dir) {
-        println!("⚠ {}: 规则 name 与目录名不一致（{}）", rule.name, dir_name(dir));
+        println!(
+            "⚠ {}: 规则 name 与目录名不一致（{}）",
+            rule.name,
+            dir_name(dir)
+        );
+    }
+    Ok(())
+}
+
+/// 单条 system 规则校验：name 非空（否则失败），name 与目录名不一致时告警，
+/// links 为空时告警（会回退到 `<name>::<name>` 拼名）。
+fn check_system_rule(rule: &SystemRule, dir: &Path) -> Result<(), String> {
+    if rule.name.trim().is_empty() {
+        return Err("name 不能为空".to_string());
+    }
+    if rule.name != dir_name(dir) {
+        println!(
+            "⚠ {}: 规则 name 与目录名不一致（{}）",
+            rule.name,
+            dir_name(dir)
+        );
+    }
+    if rule.links.is_empty() {
+        println!(
+            "⚠ {}: 未声明 links，将回退链接 {}::{}",
+            rule.name, rule.name, rule.name
+        );
     }
     Ok(())
 }
@@ -380,7 +530,11 @@ fn check_toolchain_rule(rule: &ToolchainRule, dir: &Path) -> Result<(), String> 
         return Err("name 不能为空".to_string());
     }
     if rule.name != dir_name(dir) {
-        println!("⚠ {}: 规则 name 与目录名不一致（{}）", rule.name, dir_name(dir));
+        println!(
+            "⚠ {}: 规则 name 与目录名不一致（{}）",
+            rule.name,
+            dir_name(dir)
+        );
     }
     Ok(())
 }
@@ -422,7 +576,22 @@ fn check_rule(rule: &CustomRule, dir: &Path) -> Result<(), String> {
                     }
                 }
             }
+            if rule.integration == CustomIntegration::AddSubdirectory
+                && let Some(sub) = rule.subdir.as_deref()
+                && sub != "."
+                && !src.join(sub).exists()
+            {
+                return Err(format!(
+                    "subdir '{sub}' 不存在: {}",
+                    src.join(sub).display()
+                ));
+            }
         }
+    }
+    if let Some(h) = rule.url_sha256.as_deref().filter(|h| !h.trim().is_empty())
+        && (h.len() != 64 || !h.chars().all(|c| c.is_ascii_hexdigit()))
+    {
+        return Err("url_sha256 应为 64 位十六进制字符串".to_string());
     }
     Ok(())
 }
@@ -450,7 +619,7 @@ pub fn list_custom() -> Result<()> {
     Ok(())
 }
 
-fn integration_str(i: CustomIntegration) -> &'static str {
+pub(crate) fn integration_str(i: CustomIntegration) -> &'static str {
     match i {
         CustomIntegration::AddSubdirectory => "add_subdirectory",
         CustomIntegration::Prebuilt => "prebuilt",
@@ -477,7 +646,11 @@ mod tests {
             "name = \"fmt\"\nport = \"fmt\"\nfeatures = [\"unicode\"]\ntriplet = \"x64-linux\"\n",
         )
         .unwrap();
-        std::fs::write(base.join("vcpkg/boost/cmaketool.toml"), "name = \"boost\"\n").unwrap();
+        std::fs::write(
+            base.join("vcpkg/boost/cmaketool.toml"),
+            "name = \"boost\"\n",
+        )
+        .unwrap();
         // SAFETY: ENV_LOCK 已串行化，无其他测试同时修改该变量。
         unsafe { std::env::set_var("CMAKETOOL_REPOSITORIES", &base) };
 
@@ -539,6 +712,59 @@ mod tests {
         assert_eq!(arm.c_flags, vec!["-mcpu=cortex-m4"]);
         let (_, stm) = &rules[1];
         assert_eq!(stm.c_compiler.as_deref(), Some(""));
+
+        // SAFETY: 与 set_var 对称，测试结束清理。
+        unsafe { std::env::remove_var("CMAKETOOL_REPOSITORIES") };
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn discover_system_scans_repo() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let base = std::env::temp_dir().join("cmt-system-test-repo");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("system/OpenMP")).unwrap();
+        std::fs::create_dir_all(base.join("system/Threads")).unwrap();
+        std::fs::create_dir_all(base.join("system/SDL2")).unwrap();
+        std::fs::create_dir_all(base.join("system/stray")).unwrap();
+        std::fs::write(
+            base.join("system/OpenMP/cmaketool.toml"),
+            "name = \"OpenMP\"\ndescription = \"多线程并行\"\nlinks = [\"OpenMP::OpenMP_CXX\"]\nc_links = [\"OpenMP::OpenMP_C\"]\nversion_hint = \"4.5\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("system/Threads/cmaketool.toml"),
+            "name = \"Threads\"\nlinks = [\"Threads::Threads\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("system/SDL2/cmaketool.toml"),
+            "name = \"SDL2\"\nlinks = [\"SDL2::SDL2\"]\n[[defines]]\nname = \"SDL_MAIN_HANDLED\"\ndescription = \"SDL 不接管 main\"\nkind = \"bool\"\ndefault = true\n[[defines]]\nname = \"SDL_ASSERT_LEVEL\"\nkind = \"string\"\nhint = \"2\"\n",
+        )
+        .unwrap();
+        // SAFETY: ENV_LOCK 已串行化，无其他测试同时修改该变量。
+        unsafe { std::env::set_var("CMAKETOOL_REPOSITORIES", &base) };
+
+        let rules = discover_system().unwrap();
+        let names: Vec<String> = rules.iter().map(|(_, r)| r.name.clone()).collect();
+        assert_eq!(names, vec!["OpenMP", "SDL2", "Threads"]);
+
+        let (_, omp) = &rules[0];
+        assert_eq!(omp.links, vec!["OpenMP::OpenMP_CXX"]);
+        assert_eq!(omp.c_links, vec!["OpenMP::OpenMP_C"]);
+        assert_eq!(omp.version_hint.as_deref(), Some("4.5"));
+        assert!(!omp.config);
+        let (_, sdl) = &rules[1];
+        assert_eq!(sdl.defines.len(), 2);
+        assert_eq!(sdl.defines[0].name, "SDL_MAIN_HANDLED");
+        assert_eq!(sdl.defines[0].kind, DefineKind::Bool);
+        assert!(sdl.defines[0].default);
+        assert_eq!(sdl.defines[1].name, "SDL_ASSERT_LEVEL");
+        assert_eq!(sdl.defines[1].kind, DefineKind::String);
+        assert_eq!(sdl.defines[1].hint.as_deref(), Some("2"));
+        let (_, threads) = &rules[2];
+        assert_eq!(threads.links, vec!["Threads::Threads"]);
+        assert!(threads.c_links.is_empty());
 
         // SAFETY: 与 set_var 对称，测试结束清理。
         unsafe { std::env::remove_var("CMAKETOOL_REPOSITORIES") };

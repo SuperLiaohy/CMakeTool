@@ -59,15 +59,21 @@ cmaketool deps
   `cmt_setup_deps(<name>)`）。
 
 custom 包复制到 `third_party/`，vcpkg 包合并进 `vcpkg.json`。新增 vcpkg
-依赖但项目预设里还没有 vcpkg 工具链时，会提示重新运行 `init` 以启用。
+依赖时会自动更新 `CMakePresets.json`：给 base 预设写入 vcpkg 工具链
+（`CMAKE_TOOLCHAIN_FILE`），项目有 `cmake/toolchain.cmake` 时追加
+`VCPKG_CHAINLOAD_TOOLCHAIN_FILE`，所选包声明 triplet 时写入
+`VCPKG_TARGET_TRIPLET`；预设文件不存在时提示重跑 `init`。
 
 ## 依赖三来源
 
-依赖在 init / deps 的「依赖类别」步骤选择，三类可自由组合：
+依赖在 init / deps 的「依赖类别」步骤选择，三类可自由组合。选择界面是树形导航：
+`↑↓` 移动，`→`/`Enter` 进入下一层，`←` 返回上一层（类别层返回即完成），
+包列表里 `Space` 勾选、`→` 直接进入当前包的配置（REQUIRED/版本/宏、
+vcpkg 的 features、custom 的规则摘要），`Enter` 确认勾选。
 
 | 来源 | 获取方式 | 集成方式 |
 | ---- | -------- | -------- |
-| system | find_package 查找系统已安装的库 | `find_package(...)`，target 链接 `<name>::<name>` |
+| system | 中心仓库映射表 + find_package 查找系统已安装的库 | 规则表给出各包真实链接 target（如 OpenMP→`OpenMP::OpenMP_CXX`、Boost→`Boost::headers`），支持最低版本、CONFIG 模式与可选（非 REQUIRED）依赖 |
 | custom | 中心仓库规则 + 本地源码/产物 | `add_subdirectory` / `prebuilt` / `fetchcontent` |
 | vcpkg | vcpkg 包管理器（manifest 模式） | 生成 `vcpkg.json` + `CMakePresets.json` |
 
@@ -75,9 +81,68 @@ custom 包复制到 `third_party/`，vcpkg 包合并进 `vcpkg.json`。新增 vc
 后按规则集成，vcpkg 包声明在 manifest 里、经 vcpkg 工具链安装后按
 `<name>::<link_name>` 链接。
 
+### system：中心仓库映射表
+
+system 依赖与 custom/vcpkg 一样来自中心仓库的 `<root>/system/<pkg>/`
+规则文件，规则写死各家 find_package 模块真实的链接 target（不能想当然
+拼 `<name>::<name>`）：
+
+```toml
+# <root>/system/OpenMP/cmaketool.toml
+name = "OpenMP"                    # 包名（= find_package 名，应与目录名一致）
+description = "多线程并行"          # 选择界面展示
+links = ["OpenMP::OpenMP_CXX"]     # 默认（CXX 工程）链接 target
+c_links = ["OpenMP::OpenMP_C"]     # C 工程的链接 target（空则回退 links）
+version_hint = "4.5"               # 交互式提问最低版本时的提示
+```
+
+| 字段 | 必需 | 说明 |
+| ---- | ---- | ---- |
+| `name` | 是 | 包名（= find_package 名），应与目录名一致 |
+| `description` | 否 | 选择界面展示 |
+| `config` | 否 | `find_package(... CONFIG)`，只提供 config 包的库（fmt/spdlog/Qt6）需要 |
+| `components` | 否 | 默认 `COMPONENTS` 列表（Qt6 必须显式声明） |
+| `links` | 否 | 默认链接 target 列表；为空回退 `<name>::<name>`，`validate` 会告警 |
+| `c_links` | 否 | C 工程的链接 target 列表（如 OpenMP 的 OpenMP_C），空则回退 links |
+| `version_hint` | 否 | 交互式提问最低版本时的提示文本，None 表示不提问 |
+| `[[defines]]` | 否 | 库自带宏（可多条）：`name` + `kind`（`bool`/`string`）+ `description` + bool 宏的 `default` / string 宏的 `hint` |
+
+语言解析：CXX 工程链 `links`，C 工程链 `c_links`（空则回退 `links`），
+C+CXX 混合工程两个列表取并集。
+
+交互选择 system 包时逐个提问：是否 REQUIRED（默认是，选否则生成可选依赖，
+链接用 `if(TARGET ...)` 守卫，缺库也能配置通过）、最低版本（回车跳过），
+以及映射表声明的宏——bool 宏 Confirm 是否定义（默认取规则 `default`），
+string 宏输入值（回车跳过）。所选宏渲染为
+`target_compile_definitions(${target} PRIVATE ...)`（bool 宏为裸名、
+string 宏为 `NAME=value`）。`new --package` 非交互，宏取规则默认值
+（bool 宏 `default=true` 的带上，string 宏跳过）。
+
+例（SDL2）：
+
+```toml
+name = "SDL2"
+links = ["SDL2::SDL2"]
+version_hint = "2.0"
+
+[[defines]]
+name = "SDL_MAIN_HANDLED"
+description = "SDL 不接管 main 函数"
+kind = "bool"
+default = true
+
+[[defines]]
+name = "SDL_ASSERT_LEVEL"
+description = "断言级别（0 禁用）"
+kind = "string"
+hint = "2"
+```
+
+`new --package` 也从同一张映射表取元数据。
+
 ### 中心仓库
 
-custom、vcpkg、toolchain 三类资源都放在全局中心仓库，根目录默认是
+custom、vcpkg、system、toolchain 四类资源都放在全局中心仓库，根目录默认是
 `~/.local/share/CMakeTools/repositories`（即 `dirs::data_dir()/CMakeTools/repositories`），
 可用环境变量 `CMAKETOOL_REPOSITORIES` 覆盖：
 
@@ -85,6 +150,7 @@ custom、vcpkg、toolchain 三类资源都放在全局中心仓库，根目录�
 <root>/
 ├── custom/<pkg>/cmaketool.toml + src/      # 手动库规则 + 源码/产物
 ├── vcpkg/<pkg>/cmaketool.toml              # vcpkg 包规则
+├── system/<pkg>/cmaketool.toml             # system find_package 映射表
 └── toolchains/<name>/cmaketool.toml        # 交叉编译工具链模板
 ```
 
@@ -105,8 +171,9 @@ custom 依赖来自中心仓库的 `<root>/custom/<pkg>/`：
 配套命令：
 
 - `cmaketool list-custom`：列出中心仓库所有 custom 包（名称、版本、集成方式、描述）
-- `cmaketool validate`：校验全部规则，逐包打印 `✓` / `✗`，检查解析、`src/`
-  存在性、prebuilt 的 include_dir/lib_dir 路径、fetchcontent 的 url 是否非空；
+- `cmaketool validate`：校验全部规则（custom / vcpkg / system / toolchains），
+  逐包打印 `✓` / `✗`，检查解析、`src/` 存在性、prebuilt 的 include_dir/lib_dir
+  路径、fetchcontent 的 url 与 sha256 格式、system 规则 links 声明；
   任一包失败则非零退出
 
 #### 规则文件格式（cmaketool.toml）
@@ -118,13 +185,16 @@ custom 依赖来自中心仓库的 `<root>/custom/<pkg>/`：
 | `description` | 否 | 描述，`list-custom` 和 init/deps 选择界面中展示 |
 | `version` | 否 | 版本号；fetchcontent 时作为 `GIT_TAG`，未声明则用 `main` |
 | `target` | 否 | 要链接的 CMake target，缺省为包名 |
-| `subdir` | 否 | `add_subdirectory` 的相对路径（相对 `third_party/<pkg>/`），缺省 `"."` |
+| `subdir` | 否 | `add_subdirectory` 的相对路径（相对 `third_party/<pkg>/`）；fetchcontent 时作为 `SOURCE_SUBDIR`，缺省 `"."` |
 | `include_dir` | 否 | prebuilt 的 include 目录（相对 `src/`），生成 `target_include_directories` |
-| `lib_dir` | 否 | prebuilt 的库目录（相对 `src/`），`validate` 校验存在性；当前版本未在生成的 CMake 中使用 |
+| `lib_dir` | 否 | prebuilt 的库目录（相对 `src/`），生成 `target_link_directories`，`validate` 校验存在性 |
 | `libs` | 否 | prebuilt 要链接的库名列表 |
 | `defines` | 否 | prebuilt 要注入的编译宏列表 |
 | `url` | 是（fetchcontent） | 远程 git 仓库地址 |
-| `url_sha256` | 否 | 远程产物校验值，当前版本仅记录、未校验 |
+| `url_sha256` | 否 | 远程产物校验值，生成 `URL_HASH SHA256=...`；`validate` 要求 64 位十六进制 |
+| `shallow` | 否 | fetchcontent 浅克隆（`GIT_SHALLOW TRUE`） |
+| `exclude_from_all` | 否 | `add_subdirectory(... EXCLUDE_FROM_ALL)`，跳过第三方库的 install/tests 等 ALL 目标 |
+| `system` | 否 | `add_subdirectory(... SYSTEM)`，第三方头文件按 SYSTEM 处理（压制警告） |
 | `min_cmake` | 否 | 最低 CMake 版本要求，当前版本预留、未使用 |
 
 `integration` 解析不区分大小写，`_` 和 `-` 也可省略，`addsubdirectory`、
@@ -140,13 +210,15 @@ name = "zlib"
 integration = "add_subdirectory"
 description = "zlib 源码（自带 CMakeLists.txt）"
 target = "zlibstatic"
-subdir = "."          # 可省略，默认 "."
+subdir = "."                  # 可省略，默认 "."
+exclude_from_all = true       # 可选：跳过 ALL 目标
+system = true                 # 可选：头文件 SYSTEM 化
 ```
 
 生成的 CMake：
 
 ```cmake
-add_subdirectory(third_party/zlib/.)
+add_subdirectory(third_party/zlib EXCLUDE_FROM_ALL SYSTEM)
 target_link_libraries(demo PRIVATE zlibstatic)
 ```
 
@@ -179,6 +251,8 @@ name = "fmt"
 integration = "fetchcontent"
 url = "https://github.com/fmtlib/fmt"
 version = "10.2.1"                 # 未声明时 GIT_TAG 用 "main"
+url_sha256 = "..."                 # 可选：64 位十六进制，生成 URL_HASH 锁定产物
+shallow = true                     # 可选：浅克隆
 target = "fmt"
 ```
 
@@ -186,7 +260,7 @@ target = "fmt"
 
 ```cmake
 include(FetchContent)
-FetchContent_Declare(fmt GIT_REPOSITORY https://github.com/fmtlib/fmt GIT_TAG "10.2.1")
+FetchContent_Declare(fmt GIT_REPOSITORY https://github.com/fmtlib/fmt GIT_TAG "10.2.1" GIT_SHALLOW TRUE URL_HASH SHA256=...)
 FetchContent_MakeAvailable(fmt)
 target_link_libraries(demo PRIVATE fmt)
 ```
@@ -204,15 +278,19 @@ link_name = "fmt"       # 链接 target 名，缺省用 name
 features = ["unicode"]  # 端口 features
 triplet = ""            # 交叉编译时的目标 triplet
 version = "10.2.1"      # 展示用
+version_min = "10.2.1"  # 可选：manifest 依赖的 "version>=" 约束
+baseline = "..."        # 可选：manifest 顶层 builtin-baseline（锁定 vcpkg 仓库版本）
 ```
 
-选择 vcpkg 包后生成 `vcpkg.json`（manifest 模式，顶层只有 `dependencies`，
-每项仅 `name`，配置了 features 时附带）：
+选择 vcpkg 包后生成 `vcpkg.json`（manifest 模式，顶层 `dependencies`，
+每项 `name` + 可选 `features`/`version>=`；任一包规则带 baseline 时写入
+顶层 `builtin-baseline`）：
 
 ```json
 {
+  "builtin-baseline": "f7423ee180c4b7f40d43402c2feb3859161ef625",
   "dependencies": [
-    { "name": "fmt", "features": ["unicode"] },
+    { "name": "fmt", "features": ["unicode"], "version>=": "10.2.1" },
     { "name": "sdl2" }
   ]
 }
@@ -316,7 +394,7 @@ function(cmt_setup_deps target)
     endif()
 
     # ---------- target 依赖配置 ----------
-    target_link_libraries(${target} PRIVATE OpenMP::OpenMP zlibstatic)
+    target_link_libraries(${target} PRIVATE OpenMP::OpenMP_CXX zlibstatic)
 endfunction()
 ```
 
@@ -364,10 +442,16 @@ cmake --build build/debug --preset debug
 ```bash
 cmaketool new -n demo --std c++17 -t executable \
   --sources src/main.cpp --include include \
-  --package OpenMP --tests --packaging \
+  --package OpenMP@4.5 --package "fmt@9" --package "CURL!" --tests --packaging \
   --module warnings --module utils \
   --toolchain arm-none-eabi
 ```
+
+`--package` 语法 `NAME[@版本][!]`：`@` 后为最低版本（生成
+`find_package(NAME 版本 REQUIRED)`），`!` 表示非必需（不带 REQUIRED，
+链接用 `if(TARGET ...)` 守卫）。中心仓库 `system/` 规则表内的包自动带上
+CONFIG/COMPONENTS/链接 target 等元数据（如 `fmt@9` → `find_package(fmt 9
+CONFIG REQUIRED)` 链 `fmt::fmt`）；规则表外的包回退 `<name>::<name>`。
 
 `--module deps` 会自动加入（不必显式传）。其他选项：`--define <FOO=1>`、
 `--link-lib <m>`（可重复）、`--output <dir>`。源文件未指定时默认
@@ -376,7 +460,7 @@ cmaketool new -n demo --std c++17 -t executable \
 ## 生成能力
 
 - 项目骨架（可执行 / 静态库 / 动态库 target）
-- find_package 依赖（支持 COMPONENTS、REQUIRED、自定义链接名）
+- find_package 依赖（中心仓库 system/ 映射表：真实链接 target、CONFIG 模式、COMPONENTS、最低版本、可选依赖 if(TARGET) 守卫）
 - custom 手动库（add_subdirectory / prebuilt / fetchcontent 三种集成，自动复制到 third_party/）
 - vcpkg 包管理（中心仓库 vcpkg/ 规则目录 → vcpkg.json manifest + CMakePresets.json，交叉编译时自动追加 chainload 与 triplet）
 - 自定义 .cmake 模块（含交叉编译工具链，工具链从中心仓库模板选择）

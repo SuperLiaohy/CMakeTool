@@ -3,14 +3,13 @@ mod generate;
 mod interactive;
 mod modules;
 mod repo;
+mod ui;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
-use crate::config::{
-    Config, Package, PkgSource, Project, Target, TargetKind, TestSpec, Toolchain,
-};
+use crate::config::{Config, Package, PkgSource, Project, Target, TargetKind, TestSpec, Toolchain};
 
 #[derive(Parser)]
 #[command(name = "cmaketool", version, about = "CMake 文件生成器")]
@@ -56,7 +55,7 @@ enum Command {
         /// 宏定义（如 FOO=1），可重复传入
         #[arg(long, alias = "define")]
         defines: Vec<String>,
-        /// find_package 包名，可重复传入
+        /// find_package 包名，可重复传入（支持 `NAME[@版本][!]`：`!` 表示非 REQUIRED）
         #[arg(long, alias = "package")]
         packages: Vec<String>,
         /// 链接系统库，可重复传入
@@ -198,21 +197,17 @@ fn manual_config(a: NewArgs) -> Config {
             packaging: a.packaging,
         },
         targets: vec![target],
-        packages: a
-            .packages
-            .iter()
-            .map(|p| Package {
-                name: p.clone(),
-                components: vec![],
-                link_name: None,
-                required: true,
-                source: PkgSource::System,
-                custom: None,
-                port: None,
-                features: vec![],
-                triplet: None,
-            })
-            .collect(),
+        packages: {
+            let rules: Vec<crate::repo::SystemRule> = repo::discover_system()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(_, r)| r)
+                .collect();
+            a.packages
+                .iter()
+                .map(|spec| system_package_from_spec(spec, &rules))
+                .collect()
+        },
         tests: if a.tests {
             vec![TestSpec {
                 name: "smoke".to_string(),
@@ -236,4 +231,43 @@ fn module_desc(m: &str) -> &str {
         "toolchain" => "交叉编译工具链文件",
         _ => "",
     }
+}
+
+/// 解析 `--package` 参数：`NAME[@版本][!]`（`!` 表示 optional，非 REQUIRED）。
+/// 目录内的包自动带上 CONFIG/COMPONENTS/版本提示等元数据。
+fn system_package_from_spec(spec: &str, rules: &[crate::repo::SystemRule]) -> Package {
+    let (rest, required) = match spec.strip_suffix('!') {
+        Some(r) => (r, false),
+        None => (spec, true),
+    };
+    let (name, version) = match rest.split_once('@') {
+        Some((n, v)) => (n, Some(v.to_string())),
+        None => (rest, None),
+    };
+    let mut pkg = match rules.iter().find(|r| r.name == name) {
+        Some(rule) => interactive::package_from_system_rule(rule),
+        None => Package {
+            name: name.to_string(),
+            components: vec![],
+            link_name: None,
+            required: true,
+            source: PkgSource::System,
+            custom: None,
+            port: None,
+            features: vec![],
+            triplet: None,
+            version: None,
+            config: false,
+            links: vec![],
+            c_links: vec![],
+            defines: vec![],
+            version_min: None,
+            baseline: None,
+        },
+    };
+    pkg.required = required;
+    if version.is_some() {
+        pkg.version = version;
+    }
+    pkg
 }

@@ -175,100 +175,269 @@ pub fn run(name_hint: Option<&str>, output: &Path) -> Result<()> {
 }
 
 /// 依赖类别选择循环（custom / vcpkg / system），返回用户选中的 packages。
-/// 供 init 与 deps 子命令复用。
-/// 依赖类别选择循环（custom / vcpkg / system），从空选择开始收集新包。
 /// 供 init 与 deps 子命令复用；deps 子命令下只添加不预选。
+/// 树形导航：类别层（← 返回=完成）→ 包列表（Space 勾选，→ 进入包配置，← 返回，Enter 确认）。
 pub(crate) fn select_packages(output: &Path) -> Result<Vec<Package>> {
     let mut packages: Vec<Package> = Vec::new();
-    let cat_labels = ["custom 手动库", "vcpkg 包管理器", "system find_package", "完成"];
-    loop {
-        let cat = Select::new()
-            .with_prompt("依赖类别（可多次进入补充，选择完成后回车）")
-            .default(0)
-            .items(&cat_labels)
-            .interact()?;
+    let cat_labels: Vec<String> = [
+        "custom 手动库",
+        "vcpkg 包管理器",
+        "system find_package",
+        "完成",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    while let Some(cat) = crate::ui::select_one("依赖类别", &cat_labels, 0)? {
         match cat {
-            0 => {
-                let rules = crate::repo::discover()?;
-                if rules.is_empty() {
-                    println!(
-                        "中心仓库中没有 custom 包，可用环境变量 CMAKETOOL_REPOSITORIES 指定仓库位置"
-                    );
-                    continue;
-                }
-                let items: Vec<String> = rules
-                    .iter()
-                    .map(|(_, r)| match r.description.as_deref() {
-                        Some(d) if !d.is_empty() => format!("{} ({d})", r.name),
-                        _ => r.name.clone(),
-                    })
-                    .collect();
-                let defaults: Vec<bool> = rules.iter().map(|_| false).collect();
-                let sel_idx = MultiSelect::new()
-                    .with_prompt("选择 custom 包（空格多选，回车确认）")
-                    .items(&items)
-                    .defaults(&defaults)
-                    .interact()?;
-                for &i in &sel_idx {
+            0 => select_custom_packages(output, &mut packages)?,
+            1 => select_vcpkg_packages(&mut packages)?,
+            2 => select_system_packages(&mut packages)?,
+            _ => break, // 完成
+        }
+    }
+    Ok(packages)
+}
+
+fn rule_label(name: &str, description: Option<&String>) -> String {
+    match description {
+        Some(d) if !d.is_empty() => format!("{name} ({d})"),
+        _ => name.to_string(),
+    }
+}
+
+/// custom 包层：Space 勾选，→ 查看规则摘要，Enter 确认复制+添加，← 返回。
+fn select_custom_packages(output: &Path, packages: &mut Vec<Package>) -> Result<()> {
+    let rules = crate::repo::discover()?;
+    if rules.is_empty() {
+        println!("中心仓库中没有 custom 包，可用环境变量 CMAKETOOL_REPOSITORIES 指定仓库位置");
+        return Ok(());
+    }
+    let items: Vec<String> = rules
+        .iter()
+        .map(|(_, r)| rule_label(&r.name, r.description.as_ref()))
+        .collect();
+    let mut states = vec![false; rules.len()];
+    let mut cur = 0usize;
+    loop {
+        match crate::ui::multi_select("选择 custom 包", &items, &mut states, &mut cur)? {
+            crate::ui::ListAction::Back => return Ok(()),
+            crate::ui::ListAction::Configure(i) => {
+                let rule = &rules[i].1;
+                let info = vec![
+                    format!(
+                        "集成方式: {}",
+                        crate::repo::integration_str(rule.integration)
+                    ),
+                    format!(
+                        "链接 target: {}",
+                        rule.target.as_deref().unwrap_or(&rule.name)
+                    ),
+                    format!("版本: {}", rule.version.as_deref().unwrap_or("?")),
+                ];
+                crate::ui::info_screen(&rule.name, &info)?;
+            }
+            crate::ui::ListAction::Confirm => {
+                for (i, on) in states.iter().enumerate() {
+                    if !on {
+                        continue;
+                    }
                     let (dir, rule) = &rules[i];
                     if !packages.iter().any(|p| p.name == rule.name) {
                         crate::repo::copy_into_project(rule, dir, output)?;
                         packages.push(package_from_rule(rule));
                     }
                 }
+                return Ok(());
             }
-            1 => {
-                let rules = crate::repo::discover_vcpkg()?;
-                if rules.is_empty() {
-                    println!(
-                        "中心仓库中没有 vcpkg 包，可用环境变量 CMAKETOOL_REPOSITORIES 指定仓库位置"
-                    );
-                    continue;
-                }
-                let items: Vec<String> = rules
-                    .iter()
-                    .map(|(_, r)| match r.description.as_deref() {
-                        Some(d) if !d.is_empty() => format!("{} ({d})", r.name),
-                        _ => r.name.clone(),
-                    })
-                    .collect();
-                let defaults: Vec<bool> = rules.iter().map(|_| false).collect();
-                let sel_idx = MultiSelect::new()
-                    .with_prompt("选择 vcpkg 包（空格多选，回车确认）")
-                    .items(&items)
-                    .defaults(&defaults)
+        }
+    }
+}
+
+/// vcpkg 包层：Space 勾选，→ 配置（REQUIRED + features 勾选），Enter 确认添加，← 返回。
+fn select_vcpkg_packages(packages: &mut Vec<Package>) -> Result<()> {
+    let rules = crate::repo::discover_vcpkg()?;
+    if rules.is_empty() {
+        println!("中心仓库中没有 vcpkg 包，可用环境变量 CMAKETOOL_REPOSITORIES 指定仓库位置");
+        return Ok(());
+    }
+    let items: Vec<String> = rules
+        .iter()
+        .map(|(_, r)| rule_label(&r.name, r.description.as_ref()))
+        .collect();
+    let mut states = vec![false; rules.len()];
+    let mut cur = 0usize;
+    let mut configs: Vec<Option<Package>> = (0..rules.len()).map(|_| None).collect();
+    loop {
+        match crate::ui::multi_select("选择 vcpkg 包", &items, &mut states, &mut cur)? {
+            crate::ui::ListAction::Back => return Ok(()),
+            crate::ui::ListAction::Configure(i) => {
+                let rule = &rules[i].1;
+                let mut pkg = package_from_vcpkg_rule(rule);
+                pkg.required = Confirm::new()
+                    .with_prompt(format!(
+                        "find_package({}) 找不到时直接报错（REQUIRED）？",
+                        rule.name
+                    ))
+                    .default(true)
                     .interact()?;
-                for &i in &sel_idx {
+                if !rule.features.is_empty() {
+                    let feat_items: Vec<String> = rule.features.clone();
+                    let mut fstates = vec![true; feat_items.len()];
+                    let mut fcur = 0usize;
+                    loop {
+                        match crate::ui::multi_select(
+                            &format!("配置 {} 的 features（Space 去掉不需要的）", rule.name),
+                            &feat_items,
+                            &mut fstates,
+                            &mut fcur,
+                        )? {
+                            crate::ui::ListAction::Confirm => {
+                                pkg.features = feat_items
+                                    .iter()
+                                    .zip(&fstates)
+                                    .filter(|(_, on)| **on)
+                                    .map(|(f, _)| f.clone())
+                                    .collect();
+                                break;
+                            }
+                            crate::ui::ListAction::Back => break, // 保留规则默认全部 features
+                            crate::ui::ListAction::Configure(_) => {}
+                        }
+                    }
+                }
+                configs[i] = Some(pkg);
+                states[i] = true;
+            }
+            crate::ui::ListAction::Confirm => {
+                for (i, on) in states.iter().enumerate() {
+                    if !on {
+                        continue;
+                    }
                     let rule = &rules[i].1;
-                    if !packages
+                    if packages
                         .iter()
                         .any(|p| p.source == PkgSource::Vcpkg && p.name == rule.name)
                     {
-                        packages.push(package_from_vcpkg_rule(rule));
+                        continue;
                     }
+                    packages.push(
+                        configs[i]
+                            .take()
+                            .unwrap_or_else(|| package_from_vcpkg_rule(rule)),
+                    );
                 }
+                return Ok(());
             }
-            2 => {
-                let pkg_choices = ["OpenMP", "Threads", "ZLIB", "Boost"];
-                let defaults: Vec<bool> = pkg_choices.iter().map(|_| false).collect();
-                let pkg_idx = MultiSelect::new()
-                    .with_prompt("find_package 依赖（可回车跳过）")
-                    .items(&pkg_choices)
-                    .defaults(&defaults)
-                    .interact()?;
-                for &i in &pkg_idx {
-                    let name = pkg_choices[i];
-                    if !packages.iter().any(|p| p.name == name) {
-                        packages.push(default_system_package(name));
-                    }
-                }
-            }
-            _ => break,
         }
     }
-    Ok(packages)
 }
 
+/// system 包层：Space 勾选，→ 配置（REQUIRED/版本/宏），Enter 确认添加，← 返回。
+fn select_system_packages(packages: &mut Vec<Package>) -> Result<()> {
+    let rules = crate::repo::discover_system()?;
+    if rules.is_empty() {
+        println!("中心仓库中没有 system 包，可用环境变量 CMAKETOOL_REPOSITORIES 指定仓库位置");
+        return Ok(());
+    }
+    let items: Vec<String> = rules
+        .iter()
+        .map(|(_, r)| rule_label(&r.name, r.description.as_ref()))
+        .collect();
+    let mut states = vec![false; rules.len()];
+    let mut cur = 0usize;
+    let mut configs: Vec<Option<Package>> = (0..rules.len()).map(|_| None).collect();
+    loop {
+        match crate::ui::multi_select("选择 system 包", &items, &mut states, &mut cur)? {
+            crate::ui::ListAction::Back => return Ok(()),
+            crate::ui::ListAction::Configure(i) => {
+                configs[i] = Some(configure_system_package(&rules[i].1)?);
+                states[i] = true;
+            }
+            crate::ui::ListAction::Confirm => {
+                for (i, on) in states.iter().enumerate() {
+                    if !on {
+                        continue;
+                    }
+                    let rule = &rules[i].1;
+                    if packages.iter().any(|p| p.name == rule.name) {
+                        continue;
+                    }
+                    packages.push(
+                        configs[i]
+                            .take()
+                            .unwrap_or_else(|| package_from_system_rule(rule)),
+                    );
+                }
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// system 包的配置（→ 进入）：REQUIRED、最低版本、映射表声明的宏。
+fn configure_system_package(rule: &crate::repo::SystemRule) -> Result<Package> {
+    let mut pkg = package_from_system_rule(rule);
+    pkg.required = Confirm::new()
+        .with_prompt(format!(
+            "find_package({}) 找不到时直接报错（REQUIRED）？",
+            rule.name
+        ))
+        .default(true)
+        .interact()?;
+    if let Some(hint) = rule.version_hint.as_deref().filter(|h| !h.is_empty()) {
+        let v: String = Input::new()
+            .with_prompt(format!("{} 最低版本（回车跳过，如 {}）", rule.name, hint))
+            .allow_empty(true)
+            .interact_text()?;
+        let v = v.trim().to_string();
+        if !v.is_empty() {
+            pkg.version = Some(v);
+        }
+    }
+    for spec in &rule.defines {
+        match spec.kind {
+            crate::repo::DefineKind::Bool => {
+                let prompt = match spec.description.as_deref() {
+                    Some(d) if !d.is_empty() => format!("定义宏 {}（{}）？", spec.name, d),
+                    _ => format!("定义宏 {}？", spec.name),
+                };
+                let yes = Confirm::new()
+                    .with_prompt(prompt)
+                    .default(spec.default)
+                    .interact()?;
+                if yes {
+                    if !pkg.defines.iter().any(|d| d == &spec.name) {
+                        pkg.defines.push(spec.name.clone());
+                    }
+                } else {
+                    pkg.defines.retain(|d| d != &spec.name);
+                }
+            }
+            crate::repo::DefineKind::String => {
+                let prompt = match spec.hint.as_deref() {
+                    Some(h) if !h.is_empty() => {
+                        format!("宏 {} 的值（回车跳过，如 {}）", spec.name, h)
+                    }
+                    _ => format!("宏 {} 的值（回车跳过）", spec.name),
+                };
+                let v: String = Input::new()
+                    .with_prompt(prompt)
+                    .allow_empty(true)
+                    .interact_text()?;
+                let v = v.trim().to_string();
+                pkg.defines
+                    .retain(|d| !d.starts_with(&format!("{}=", spec.name)));
+                if !v.is_empty() {
+                    pkg.defines.push(format!("{}={v}", spec.name));
+                }
+            }
+        }
+    }
+    Ok(pkg)
+}
+
+#[cfg(test)]
 fn default_system_package(name: &str) -> Package {
     Package {
         name: name.to_string(),
@@ -280,6 +449,44 @@ fn default_system_package(name: &str) -> Package {
         port: None,
         features: vec![],
         triplet: None,
+        version: None,
+        config: false,
+        links: vec![],
+        c_links: vec![],
+        defines: vec![],
+        version_min: None,
+        baseline: None,
+    }
+}
+
+/// system 规则 → Package：find_package 名、COMPONENTS、CONFIG 与链接 target
+/// 全部来自中心仓库规则表，生成侧不再硬编码。
+/// 宏取规则默认值：bool 宏 default=true 时带上；string 宏留给交互输入。
+pub(crate) fn package_from_system_rule(rule: &crate::repo::SystemRule) -> Package {
+    let mut defines: Vec<String> = Vec::new();
+    for spec in &rule.defines {
+        match spec.kind {
+            crate::repo::DefineKind::Bool if spec.default => defines.push(spec.name.clone()),
+            _ => {}
+        }
+    }
+    Package {
+        name: rule.name.clone(),
+        components: rule.components.clone(),
+        link_name: None,
+        required: true,
+        source: PkgSource::System,
+        custom: None,
+        port: None,
+        features: vec![],
+        triplet: None,
+        version: None,
+        config: rule.config,
+        links: rule.links.clone(),
+        c_links: rule.c_links.clone(),
+        defines,
+        version_min: None,
+        baseline: None,
     }
 }
 
@@ -294,6 +501,13 @@ pub(crate) fn package_from_vcpkg_rule(rule: &crate::repo::VcpkgRule) -> Package 
         port: Some(rule.port.clone().unwrap_or_else(|| rule.name.clone())),
         features: rule.features.clone(),
         triplet: rule.triplet.clone(),
+        version: None,
+        config: false,
+        links: vec![],
+        c_links: vec![],
+        defines: vec![],
+        version_min: rule.version_min.clone(),
+        baseline: rule.baseline.clone(),
     }
 }
 
@@ -315,10 +529,20 @@ pub(crate) fn package_from_rule(rule: &crate::repo::CustomRule) -> Package {
             url: rule.url.clone(),
             url_sha256: rule.url_sha256.clone(),
             version: rule.version.clone(),
+            exclude_from_all: rule.exclude_from_all,
+            system: rule.system,
+            shallow: rule.shallow,
         }),
         port: None,
         features: vec![],
         triplet: None,
+        version: None,
+        config: false,
+        links: vec![],
+        c_links: vec![],
+        defines: vec![],
+        version_min: None,
+        baseline: None,
     }
 }
 
@@ -385,18 +609,64 @@ pub fn run_deps(output: &Path) -> Result<()> {
     append_deps_block(output, &to_add)?;
     merge_vcpkg_json(output, &to_add)?;
     if to_add.iter().any(|p| p.source == PkgSource::Vcpkg) {
-        let presets_path = output.join("CMakePresets.json");
-        let has_vcpkg_hint = if presets_path.exists() {
-            std::fs::read_to_string(&presets_path)
-                .map(|s| s.contains("VCPKG_ROOT"))
-                .unwrap_or(false)
-        } else {
-            false
-        };
-        if !has_vcpkg_hint {
-            println!("提示: 新增了 vcpkg 依赖，请重新运行 cmaketool init 以启用 vcpkg 工具链");
-        }
+        ensure_vcpkg_preset(output, &to_add)?;
     }
+    Ok(())
+}
+
+/// 新增 vcpkg 依赖时增量更新 CMakePresets.json：给 base 预设写入 vcpkg 工具链。
+/// - 已有 vcpkg 工具链则幂等跳过（cacheVariables 同值覆盖）
+/// - 项目有 cmake/toolchain.cmake 时追加 VCPKG_CHAINLOAD_TOOLCHAIN_FILE
+/// - 所选 vcpkg 包声明 triplet 且预设里没有时写入 VCPKG_TARGET_TRIPLET
+///
+/// 预设文件不存在时提示重跑 init（init 全量生成预设）。
+fn ensure_vcpkg_preset(output: &Path, new_pkgs: &[Package]) -> Result<()> {
+    let presets_path = output.join("CMakePresets.json");
+    if !presets_path.exists() {
+        println!("提示: 未找到 CMakePresets.json，请重新运行 cmaketool init 以启用 vcpkg 工具链");
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(&presets_path)?;
+    let mut doc: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| anyhow::anyhow!("CMakePresets.json 解析失败: {e}"))?;
+    let Some(presets) = doc["configurePresets"].as_array_mut() else {
+        println!("提示: CMakePresets.json 结构无法识别，请重新运行 cmaketool init");
+        return Ok(());
+    };
+    let Some(base) = presets.iter_mut().find(|p| p["name"] == "base") else {
+        println!("提示: 未找到 base 预设，请重新运行 cmaketool init");
+        return Ok(());
+    };
+    let vars = match base["cacheVariables"].as_object_mut() {
+        Some(v) => v,
+        None => {
+            base["cacheVariables"] = serde_json::json!({});
+            base["cacheVariables"].as_object_mut().unwrap()
+        }
+    };
+    vars.insert(
+        "CMAKE_TOOLCHAIN_FILE".to_string(),
+        serde_json::json!("$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake"),
+    );
+    if output.join("cmake").join("toolchain.cmake").exists() {
+        vars.insert(
+            "VCPKG_CHAINLOAD_TOOLCHAIN_FILE".to_string(),
+            serde_json::json!("${sourceDir}/cmake/toolchain.cmake"),
+        );
+    }
+    if !vars.contains_key("VCPKG_TARGET_TRIPLET")
+        && let Some(t) = new_pkgs
+            .iter()
+            .filter(|p| p.source == PkgSource::Vcpkg)
+            .find_map(|p| p.triplet.clone())
+    {
+        vars.insert("VCPKG_TARGET_TRIPLET".to_string(), serde_json::json!(t));
+    }
+    std::fs::write(
+        &presets_path,
+        serde_json::to_string_pretty(&doc).map_err(anyhow::Error::from)?,
+    )?;
+    println!("  ✓ {}", presets_path.display());
     Ok(())
 }
 
@@ -465,11 +735,38 @@ fn block_lines(block: &str) -> Vec<String> {
     v
 }
 
+/// 从 CMakeLists.txt 的 project(... LANGUAGES ...) 解析语言列表；解析不到时缺省 CXX。
+fn parse_project_languages(cmake_text: &str) -> Vec<String> {
+    for line in cmake_text.lines() {
+        let t = line.trim();
+        if !t.starts_with("project(") {
+            continue;
+        }
+        let Some(idx) = t.find("LANGUAGES") else {
+            continue;
+        };
+        let rest = &t[idx + "LANGUAGES".len()..];
+        let langs: Vec<String> = rest
+            .trim_start_matches(|c: char| !c.is_alphanumeric())
+            .split(|c: char| c == ')' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .take_while(|s| *s != "NONE")
+            .map(String::from)
+            .collect();
+        if !langs.is_empty() {
+            return langs;
+        }
+    }
+    vec!["CXX".to_string()]
+}
+
 /// 把新包追加到 cmake/deps.cmake（守卫内 + endfunction 前两锚点插入）。
 /// deps.cmake 不存在时全量创建并给 CMakeLists 打钩子。
 fn append_deps_block(output: &Path, new_pkgs: &[Package]) -> Result<()> {
     let deps_path = output.join("cmake").join("deps.cmake");
     if !deps_path.exists() {
+        let cmake_text = std::fs::read_to_string(output.join("CMakeLists.txt")).unwrap_or_default();
+        let languages = parse_project_languages(&cmake_text);
         let mut body = String::from(
             "# Generated by cmaketool — 集中管理三方依赖\n# 用法: 在 CMakeLists.txt 中为每个 target 调用 cmt_setup_deps(<target>)\n\n",
         );
@@ -483,7 +780,9 @@ fn append_deps_block(output: &Path, new_pkgs: &[Package]) -> Result<()> {
         );
         body.push_str(&crate::modules::render_deps_globals_block(new_pkgs));
         body.push_str("    endif()\n\n");
-        body.push_str(&crate::modules::render_deps_target_block(new_pkgs));
+        body.push_str(&crate::modules::render_deps_target_block(
+            new_pkgs, &languages,
+        ));
         body.push_str("endfunction()\n");
         std::fs::create_dir_all(deps_path.parent().unwrap())?;
         std::fs::write(&deps_path, body)?;
@@ -493,6 +792,9 @@ fn append_deps_block(output: &Path, new_pkgs: &[Package]) -> Result<()> {
     }
 
     let text = std::fs::read_to_string(&deps_path)?;
+    let languages = parse_project_languages(
+        &std::fs::read_to_string(output.join("CMakeLists.txt")).unwrap_or_default(),
+    );
     let lines: Vec<String> = text.split('\n').map(String::from).collect();
     let bi = lines
         .iter()
@@ -507,15 +809,15 @@ fn append_deps_block(output: &Path, new_pkgs: &[Package]) -> Result<()> {
     let Some(ei) = ei else {
         bail!("cmake/deps.cmake 结构无法识别，请重新运行 cmaketool init 全量重建");
     };
-    let fi = lines
-        .iter()
-        .position(|l| l.contains("endfunction"));
+    let fi = lines.iter().position(|l| l.contains("endfunction"));
     let Some(fi) = fi else {
         bail!("cmake/deps.cmake 结构无法识别，请重新运行 cmaketool init 全量重建");
     };
 
     let globals = block_lines(&crate::modules::render_deps_globals_block(new_pkgs));
-    let target = block_lines(&crate::modules::render_deps_target_block(new_pkgs));
+    let target = block_lines(&crate::modules::render_deps_target_block(
+        new_pkgs, &languages,
+    ));
     let mut out: Vec<String> = Vec::with_capacity(lines.len() + globals.len() + target.len());
     for (i, line) in lines.iter().enumerate() {
         if i == ei {
@@ -632,6 +934,13 @@ mod tests {
             port: None,
             features: vec![],
             triplet: None,
+            version: None,
+            config: false,
+            links: vec![],
+            c_links: vec![],
+            defines: vec![],
+            version_min: None,
+            baseline: None,
         }
     }
 
@@ -646,6 +955,13 @@ mod tests {
             port: Some(name.to_string()),
             features: vec![],
             triplet: None,
+            version: None,
+            config: false,
+            links: vec![],
+            c_links: vec![],
+            defines: vec![],
+            version_min: None,
+            baseline: None,
         }
     }
 
@@ -680,7 +996,7 @@ endfunction()
 
         let text = std::fs::read_to_string(dir.join("cmake/deps.cmake")).unwrap();
         assert!(text.contains("find_package(Threads REQUIRED)"));
-        assert!(text.contains("add_subdirectory(third_party/zlib/.)"));
+        assert!(text.contains("add_subdirectory(third_party/zlib)"));
         assert!(text.contains("target_link_libraries(${target} PRIVATE Threads::Threads)"));
         assert!(text.contains("target_link_libraries(${target} PRIVATE zlibstatic)"));
         assert!(text.ends_with("# ===== cmaketool 自动生成区域 END =====\n"));
@@ -727,7 +1043,11 @@ add_executable(test_smoke tests/test.cpp)
         std::fs::create_dir_all(dir.join("third_party/zlib")).unwrap();
         std::fs::create_dir_all(dir.join("cmake")).unwrap();
         std::fs::write(dir.join("cmake/deps.cmake"), SAMPLE_DEPS).unwrap();
-        std::fs::write(dir.join("vcpkg.json"), "{\"dependencies\":[{\"name\":\"fmt\"}]}").unwrap();
+        std::fs::write(
+            dir.join("vcpkg.json"),
+            "{\"dependencies\":[{\"name\":\"fmt\"}]}",
+        )
+        .unwrap();
 
         let keys = detect_existing_deps(&dir);
         assert!(keys.contains(&"zlib".to_string()));
@@ -759,11 +1079,116 @@ add_executable(test_smoke tests/test.cpp)
         .unwrap();
         merge_vcpkg_json(&dir, &[vcpkg_pkg("fmt"), vcpkg_pkg("boost")]).unwrap();
         let v: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.join("vcpkg.json")).unwrap()).unwrap();
+            serde_json::from_str(&std::fs::read_to_string(dir.join("vcpkg.json")).unwrap())
+                .unwrap();
         let deps = v["dependencies"].as_array().unwrap();
         assert_eq!(deps.len(), 2);
         assert_eq!(deps[0]["name"], "fmt");
         assert_eq!(deps[1]["name"], "boost");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn package_from_system_rule_default_defines() {
+        let rule = crate::repo::SystemRule {
+            name: "SDL2".to_string(),
+            description: None,
+            config: false,
+            components: vec![],
+            links: vec!["SDL2::SDL2".to_string()],
+            c_links: vec![],
+            version_hint: None,
+            defines: vec![
+                crate::repo::DefineSpec {
+                    name: "SDL_MAIN_HANDLED".to_string(),
+                    description: None,
+                    kind: crate::repo::DefineKind::Bool,
+                    default: true,
+                    hint: None,
+                },
+                crate::repo::DefineSpec {
+                    name: "SDL_ASSERT_LEVEL".to_string(),
+                    description: None,
+                    kind: crate::repo::DefineKind::String,
+                    default: false,
+                    hint: Some("2".to_string()),
+                },
+            ],
+        };
+        let pkg = package_from_system_rule(&rule);
+        // bool 宏按 default 带上，string 宏留给交互输入
+        assert_eq!(pkg.defines, vec!["SDL_MAIN_HANDLED".to_string()]);
+    }
+
+    #[test]
+    fn ensure_vcpkg_preset_merges_base() {
+        let dir = temp_dir("vpk");
+        let presets = r#"{
+  "version": 3,
+  "configurePresets": [
+    { "name": "base", "hidden": true, "binaryDir": "${sourceDir}/build", "cacheVariables": { } },
+    { "name": "debug", "inherits": "base", "binaryDir": "${sourceDir}/build/debug" }
+  ],
+  "buildPresets": [
+    { "name": "debug", "configurePreset": "debug" }
+  ]
+}"#;
+        std::fs::write(dir.join("CMakePresets.json"), presets).unwrap();
+        std::fs::create_dir_all(dir.join("cmake")).unwrap();
+        std::fs::write(dir.join("cmake/toolchain.cmake"), "").unwrap();
+
+        let mut pkg = vcpkg_pkg("fmt");
+        pkg.triplet = Some("arm64-linux".to_string());
+        ensure_vcpkg_preset(&dir, &[pkg]).unwrap();
+
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("CMakePresets.json")).unwrap())
+                .unwrap();
+        assert_eq!(v["version"], 3);
+        let base = v["configurePresets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "base")
+            .unwrap();
+        assert_eq!(
+            base["cacheVariables"]["CMAKE_TOOLCHAIN_FILE"],
+            "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake"
+        );
+        assert_eq!(
+            base["cacheVariables"]["VCPKG_CHAINLOAD_TOOLCHAIN_FILE"],
+            "${sourceDir}/cmake/toolchain.cmake"
+        );
+        assert_eq!(
+            base["cacheVariables"]["VCPKG_TARGET_TRIPLET"],
+            "arm64-linux"
+        );
+        // debug 预设保留
+        assert!(
+            v["configurePresets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["name"] == "debug")
+        );
+
+        // 再次运行幂等（triplet 已存在时不覆盖）
+        let mut pkg2 = vcpkg_pkg("boost");
+        pkg2.triplet = Some("x64-linux".to_string());
+        ensure_vcpkg_preset(&dir, &[pkg2]).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("CMakePresets.json")).unwrap())
+                .unwrap();
+        let base = v["configurePresets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "base")
+            .unwrap();
+        assert_eq!(
+            base["cacheVariables"]["VCPKG_TARGET_TRIPLET"],
+            "arm64-linux"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
